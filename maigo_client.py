@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, Tuple
+import json
 
 import httpx
 
@@ -40,6 +41,10 @@ class MaiGOClient(Protocol):
         high_confidence_only: bool = False,
         timeout_ms: Optional[int] = None,
     ) -> str: ...
+
+    async def relay_signal(self, payload: Dict[str, Any]) -> Dict[str, Any]: ...
+
+    async def patch_signal(self, checkout_id: str, signal_id: int, payload: Dict[str, Any]) -> Dict[str, Any]: ...
 
     async def close(self) -> None: ...
 
@@ -160,6 +165,65 @@ class HttpMaiGOClient:
             return str(data.get("text") or "") if isinstance(data, dict) else ""
         except httpx.HTTPError as exc:
             raise MaiGOClientError(f"检索 MaiGO 跨端经历失败: {exc}") from exc
+
+    async def relay_signal(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """向当前活跃场次实时投递事项或口信（无活跃场次时服务端可自动落为待兑现约定）。"""
+        if not self._base_url:
+            raise MaiGOClientError("MaiGO 服务端地址未配置")
+        client = self._get_client()
+        try:
+            resp = await client.post("/api/v1/sessions/active/signals", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return dict(data) if isinstance(data, dict) else {}
+        except httpx.HTTPError as exc:
+            raise MaiGOClientError(f"向 MaiGO 实时投递事项失败: {exc}") from exc
+
+    async def patch_signal(self, checkout_id: str, signal_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """更新场次实时信令状态或标记本端已完成外发通知。"""
+        if not self._base_url:
+            raise MaiGOClientError("MaiGO 服务端地址未配置")
+        client = self._get_client()
+        try:
+            resp = await client.patch(f"/api/v1/sessions/{checkout_id}/signals/{int(signal_id)}", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return dict(data) if isinstance(data, dict) else {}
+        except httpx.HTTPError as exc:
+            raise MaiGOClientError(f"更新 MaiGO 实时信令失败: {exc}") from exc
+
+    async def stream_notifications(self) -> AsyncIterator[Tuple[str, Dict[str, Any]]]:
+        """订阅 MaiGO SSE 通知流，逐帧产出 ``(event_type, data_dict)``（自动忽略保活注释帧）。"""
+        if not self._base_url:
+            raise MaiGOClientError("MaiGO 服务端地址未配置")
+        timeout = httpx.Timeout(connect=5.0, read=None, write=5.0, pool=5.0)
+        try:
+            async with httpx.AsyncClient(base_url=self._base_url, headers=self._headers, timeout=timeout) as client:
+                async with client.stream("GET", "/api/v1/stream/notifications") as resp:
+                    resp.raise_for_status()
+                    event_name = "message"
+                    data_lines: List[str] = []
+                    async for raw_line in resp.aiter_lines():
+                        line = raw_line.rstrip("\r\n")
+                        if not line:
+                            if data_lines:
+                                raw_data = "\n".join(data_lines)
+                                try:
+                                    parsed = json.loads(raw_data)
+                                except json.JSONDecodeError:
+                                    parsed = {"raw": raw_data}
+                                yield event_name, (parsed if isinstance(parsed, dict) else {"value": parsed})
+                            event_name = "message"
+                            data_lines = []
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("event:"):
+                            event_name = line[6:].strip() or "message"
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].lstrip())
+        except httpx.HTTPError as exc:
+            raise MaiGOClientError(f"订阅 MaiGO SSE 通知流中断: {exc}") from exc
 
     async def close(self) -> None:
         """关闭底层 httpx 连接池（幂等）。"""

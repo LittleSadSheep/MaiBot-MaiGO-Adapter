@@ -34,6 +34,15 @@ class _StubMaiGOClient:
         self.posted_batches: List[List[Dict[str, Any]]] = []
         self.context_requests: List[Dict[str, Any]] = []
         self.recall_calls: List[Dict[str, Any]] = []
+        self.relay_calls: List[Dict[str, Any]] = []
+        self.patch_calls: List[Dict[str, Any]] = []
+        self.relay_response: Dict[str, Any] = {
+            "ok": True,
+            "live": True,
+            "queued": True,
+            "checkout_id": "chk-live-1",
+            "signal": {"id": 42, "status": "pending"},
+        }
         self.fail_network = False
         self.context_by_vis: Dict[str, Dict[str, Any]] = {
             "public": {
@@ -163,6 +172,18 @@ class _StubMaiGOClient:
             }
         )
         return self.recall_reply
+
+    async def relay_signal(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.fail_network:
+            raise plugin_mod.MaiGOClientError("network down")
+        self.relay_calls.append(dict(payload))
+        return dict(self.relay_response)
+
+    async def patch_signal(self, checkout_id: str, signal_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.fail_network:
+            raise plugin_mod.MaiGOClientError("network down")
+        self.patch_calls.append({"checkout_id": checkout_id, "signal_id": signal_id, "payload": dict(payload)})
+        return {"id": signal_id, "checkout_id": checkout_id, **payload}
 
     async def close(self) -> None:
         return None
@@ -643,5 +664,123 @@ async def test_startup_history_backfill_scope_filtering_and_new_group_incrementa
         assert inc == 1
         second_events = [ev for batch in stub.posted_batches for ev in batch]
         assert len(second_events) == 1 and "新群二号" in second_events[0]["summary"]
+    finally:
+        await plugin.on_unload()
+
+
+async def test_relay_to_live_tool_and_outbound_receipt_post_dispatch() -> None:
+    """端到端覆盖 relay_to_live 实时托付、离线转约定兜底、完成回执与直播主动发群及防重冷却。"""
+    clock = ManualClock(20_000_000)
+    host = FakeHost()
+    stub = _StubMaiGOClient()
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: stub, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config(group_ids=[WHITELIST_GROUP_ID], sync_private=True)
+    await plugin.on_load()
+
+    try:
+        # 先追踪一条白名单群入站消息，用于自动识别群名与默认 requester
+        await plugin.track_inbound_message(
+            message={
+                "session_id": WHITELIST_STREAM_ID,
+                "platform": "qq",
+                "processed_plain_text": "帮我往仓储终端放一桶水",
+                "message_info": {
+                    "group_info": {"group_id": WHITELIST_GROUP_ID, "group_name": WHITELIST_GROUP_NAME},
+                    "user_info": {"user_id": "20001", "user_nickname": "群友乙"},
+                },
+            }
+        )
+
+        # 1. 白名单群播中调用 relay_to_live 成功实时投递
+        res_ok = await plugin.handle_relay_to_live(
+            content="往营地仓储终端放一桶水",
+            group_id=WHITELIST_GROUP_ID,
+            stream_id=WHITELIST_STREAM_ID,
+        )
+        assert res_ok["success"] is True and res_ok["live"] is True and res_ok["signal_id"] == 42
+        assert stub.relay_calls[-1]["source_scope"] == f"group:{WHITELIST_GROUP_ID}"
+        assert stub.relay_calls[-1]["requester"] == "群友乙"
+
+        # 2. 非白名单群被拒绝实时递活
+        res_deny = await plugin.handle_relay_to_live(
+            content="乱递指令",
+            group_id=NON_WHITELIST_GROUP_ID,
+            stream_id=NON_WHITELIST_STREAM_ID,
+        )
+        assert res_deny["success"] is False
+
+        # 3. 离线兜底：当前未开播时返回已记为待兑现约定
+        stub.relay_response = {
+            "ok": True,
+            "live": False,
+            "saved_as_promise": True,
+            "promise_id": 88,
+        }
+        res_off = await plugin.handle_relay_to_live(
+            content="下场开播修刷石机",
+            group_id=WHITELIST_GROUP_ID,
+            stream_id=WHITELIST_STREAM_ID,
+        )
+        assert res_off["success"] is True and res_off["saved_as_promise"] is True and "约#88" in res_off["content"]
+
+        # 4. 服务端下发待外发信令：1 条完成回执 + 2 条直播主动发群（同群第二条应命中冷却跳过）
+        stub.context_by_vis["group"]["pending_outbound_signals"] = [
+            {
+                "id": 101,
+                "checkout_id": "chk-live-1",
+                "direction": "to_live",
+                "kind": "action",
+                "source_branch": "maibot",
+                "source_scope": f"group:{WHITELIST_GROUP_ID}",
+                "requester": "群友乙",
+                "content": "往营地仓储终端放一桶水",
+                "reply_back": True,
+                "status": "done",
+                "reply_note": "已经舀水存进终端啦",
+            },
+            {
+                "id": 102,
+                "checkout_id": "chk-live-1",
+                "direction": "from_live",
+                "kind": "post",
+                "source_branch": "amaidesu",
+                "target_branch": "maibot",
+                "target_scope": WHITELIST_GROUP_NAME,
+                "content": "刚做出第一块合金锭！",
+                "status": "pending",
+            },
+            {
+                "id": 103,
+                "checkout_id": "chk-live-1",
+                "direction": "from_live",
+                "kind": "post",
+                "source_branch": "amaidesu",
+                "target_branch": "maibot",
+                "target_scope": WHITELIST_GROUP_NAME,
+                "content": "紧接着再发一条（应被冷却拦住）",
+                "status": "pending",
+            },
+        ]
+        await plugin.refresh_once()
+        # 应触发 2 次主动发言：#101 完成回执 + #102 首条主动冒泡；#103 命中冷却被跳过，但 3 条都已回写 mark_notified
+        assert len(host.trigger_calls) == 2
+        assert host.trigger_calls[0]["reason"] == "maigo_signal_receipt"
+        assert "已经舀水存进终端啦" in host.trigger_calls[0]["intent"]
+        assert host.trigger_calls[1]["reason"] == "maigo_live_post"
+        assert "第一块合金锭" in host.trigger_calls[1]["intent"]
+        assert [c["signal_id"] for c in stub.patch_calls] == [101, 102, 103]
+
+        # 重启插件再刷同一批待外发信令，因持久化去重不会重复刷群
+        await plugin.on_unload()
+        plugin2 = plugin_mod.MaiGOAdapterPlugin(
+            client_factory=lambda _cfg: stub, clock_ms=clock, start_background=False
+        )
+        plugin2._ctx = host.make_context()
+        plugin2._plugin_config_instance = _make_config(group_ids=[WHITELIST_GROUP_ID], sync_private=True)
+        await plugin2.on_load()
+        await plugin2.refresh_once()
+        assert len(host.trigger_calls) == 2
+        await plugin2.on_unload()
     finally:
         await plugin.on_unload()

@@ -22,6 +22,7 @@ from .context_cache import (
 )
 from .go_live import GoLiveAnnouncer, GoLiveSettings
 from .maigo_client import HttpMaiGOClient, MaiGOClient, MaiGOClientError
+from .signal_dispatcher import SignalDispatcher, SignalDispatchSettings
 from .speech_buffer import SpeechWindowBuffer, is_pre_recall_candidate_query
 
 _CONTEXT_ITEM_SCHEMA_VERSION = 1
@@ -61,10 +62,12 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         self._tracker: Optional[SessionTracker] = None
         self._cache: Optional[ContextCacheStore] = None
         self._go_live: Optional[GoLiveAnnouncer] = None
+        self._signal_dispatcher: Optional[SignalDispatcher] = None
         self._backfiller: Optional[HistoryBackfiller] = None
         self._speech_buffer: Optional[SpeechWindowBuffer] = None
         self._last_pre_recall: Dict[str, tuple[int, str]] = {}
         self._poll_task: Optional[asyncio.Task[None]] = None
+        self._sse_task: Optional[asyncio.Task[None]] = None
         self._backfill_task: Optional[asyncio.Task[int]] = None
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self._schema_mismatch_logged = False
@@ -87,6 +90,18 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             delay_ms=cfg.go_live.delay_ms,
             stale_after_ms=cfg.go_live.stale_after_ms,
             room_url=cfg.go_live.room_url.strip(),
+        )
+
+    def _relay_settings(self, cfg: MaiGOAdapterConfig) -> SignalDispatchSettings:
+        raw_groups = cfg.relay.allowed_group_ids or cfg.scope.group_ids
+        allowed = tuple(dict.fromkeys(item.strip() for item in raw_groups if item.strip()))
+        return SignalDispatchSettings(
+            enabled=cfg.relay.enabled,
+            platform=cfg.scope.platform.strip() or "qq",
+            self_branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
+            allowed_group_ids=allowed,
+            allow_private=cfg.relay.allow_private,
+            proactive_post_cooldown_ms=cfg.relay.proactive_post_cooldown_ms,
         )
 
     async def on_load(self) -> None:
@@ -116,6 +131,15 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             clock_ms=self._clock_ms,
         )
         self._go_live.load()
+        self._signal_dispatcher = SignalDispatcher(
+            self.ctx,
+            self._tracker,
+            self._relay_settings(cfg),
+            state_path=self.ctx.paths.data_dir / "signal_handled.json",
+            logger=self.ctx.logger,
+            clock_ms=self._clock_ms,
+        )
+        self._signal_dispatcher.load()
         self._backfiller = HistoryBackfiller(
             data_dir=self.ctx.paths.data_dir,
             client=self._client,
@@ -142,10 +166,12 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         )
         if self._start_background and cfg.plugin.enabled and cfg.server.url.strip():
             self._poll_task = asyncio.create_task(self._poll_loop(), name="maigo_adapter.poll")
+            if cfg.relay.enabled and cfg.relay.sse_enabled:
+                self._sse_task = asyncio.create_task(self._sse_loop(), name="maigo_adapter.sse")
 
     async def on_unload(self) -> None:
-        """停后台轮询、刷出窗口归并缓冲、等待收尾上报任务并关闭连接。"""
-        for bg in (self._poll_task, self._backfill_task):
+        """停后台轮询与 SSE 监听、刷出窗口归并缓冲、等待收尾上报任务并关闭连接。"""
+        for bg in (self._poll_task, self._sse_task, self._backfill_task):
             if bg is not None and not bg.done():
                 bg.cancel()
                 try:
@@ -153,6 +179,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 except asyncio.CancelledError:
                     pass
         self._poll_task = None
+        self._sse_task = None
         self._backfill_task = None
         await self.flush_pending_tasks()
         if self._client is not None:
@@ -174,6 +201,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             )
         if self._go_live is not None:
             self._go_live.update_settings(self._go_live_settings(cfg))
+        if self._signal_dispatcher is not None:
+            self._signal_dispatcher.update_settings(self._relay_settings(cfg))
         if self._client is not None:
             await self._client.close()
         self._client = self._build_client(cfg)
@@ -518,8 +547,143 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             self.ctx.logger.warning(f"recall_life 工具查询 MaiGO 失败: {exc}")
             return {"success": False, "error": f"暂时连不上 MaiGO：{exc}"}
 
+    @Tool(
+        "relay_to_live",
+        description=(
+            "将你在当前群聊/私聊中答应要在正在进行的直播或 MC 游戏里顺手办理的事项，或需要立刻记到主屏手头的提醒，"
+            "秒级同步到直播/游戏侧。若当前正在开播，直播与游戏端 1 秒内就会收到并安排执行，办完后自动把结果回传到本会话；"
+            "若当前未开播，会自动记为跨端待兑现约定留到下场开播并如实告诉你。"
+        ),
+        parameters=[
+            ToolParameterInfo(
+                name="content",
+                param_type=ToolParamType.STRING,
+                description="简明具体的事项内容（例如「往营地共用 AE 网络放一桶水」「去看看西边仓库的机器」）",
+                required=True,
+            ),
+            ToolParameterInfo(
+                name="kind",
+                param_type=ToolParamType.STRING,
+                description="事项类型：action（需要在直播/游戏里动手办的事，默认）或 note（仅顺口记住的提醒）",
+                required=False,
+            ),
+            ToolParameterInfo(
+                name="requester",
+                param_type=ToolParamType.STRING,
+                description="拜托这件事的人的可读称呼（不要填数字账号；留空自动取当前对话者）",
+                required=False,
+            ),
+            ToolParameterInfo(
+                name="reply_back",
+                param_type=ToolParamType.BOOLEAN,
+                description="办完或暂时办不了时，是否顺手回到本会话告诉对方结果，默认 true",
+                required=False,
+            ),
+        ],
+        visibility="visible",
+    )
+    async def handle_relay_to_live(
+        self,
+        content: Any = "",
+        kind: Any = "action",
+        requester: Any = "",
+        reply_back: Any = True,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """将麦麦确认答应的实时事项秒级写入 MaiGO 场次信令，触发直播/MC 侧立即感知。"""
+        if not self.config.plugin.enabled or not self.config.relay.enabled or self._client is None:
+            return {"success": False, "error": "播中实时同步未启用"}
+        clean_content = " ".join(str(content or "").split()).strip()
+        if not clean_content:
+            return {"success": False, "error": "请写明要记到直播/游戏手头的具体事项"}
+
+        clean_kind = str(kind or "action").strip().lower()
+        if clean_kind not in ("action", "note"):
+            clean_kind = "action"
+
+        group_id = str(kwargs.get("group_id") or "").strip()
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "").strip()
+        is_private = kwargs.get("is_private") is True
+        if not group_id and stream_id and self._tracker is not None:
+            group_id = self._tracker.group_id_of(stream_id)
+            if not group_id:
+                resolved = await self._tracker.resolve_visibility(stream_id)
+                if resolved == "private":
+                    is_private = True
+
+        settings = self._relay_settings(self.config)
+        if group_id:
+            if settings.allowed_group_ids and group_id not in settings.allowed_group_ids:
+                return {
+                    "success": False,
+                    "error": "当前群未开启实时转达给直播，请直接告诉对方去直播间弹幕或游戏内说。",
+                }
+            vis = "group"
+            source_scope = f"group:{group_id}"
+        elif is_private:
+            if not settings.allow_private:
+                return {"success": False, "error": "当前私聊未开启实时转达给直播。"}
+            vis = "private"
+            source_scope = f"private:{stream_id}" if stream_id else ""
+        else:
+            vis = "group"
+            source_scope = f"stream:{stream_id}" if stream_id else ""
+
+        req_name = str(requester or "").strip()
+        if not req_name and stream_id and self._tracker is not None:
+            req_name = self._tracker.last_inbound_actor_name(stream_id)
+
+        branch_id = (self.config.server.branch_id or "maibot").strip().lower()
+        payload: Dict[str, Any] = {
+            "direction": "to_live",
+            "kind": clean_kind,
+            "source_branch": branch_id,
+            "source_scope": source_scope,
+            "visibility": vis,
+            "requester": req_name[:64],
+            "content": clean_content[:800],
+            "reply_back": bool(reply_back),
+            "fallback_to_promise": True,
+        }
+        try:
+            res = await self._client.relay_signal(payload)
+        except MaiGOClientError as exc:
+            self.ctx.logger.warning(f"relay_to_live 投递 MaiGO 失败: {exc}")
+            return {"success": False, "error": f"暂时连不上 MaiGO，无法实时同步：{exc}"}
+
+        if not res.get("ok", True):
+            return {"success": False, "error": str(res.get("message") or "直播手头待办已满，稍后再试")}
+        if res.get("live"):
+            sig = res.get("signal") if isinstance(res.get("signal"), dict) else {}
+            sig_id = sig.get("id")
+            self.ctx.logger.info(
+                f"relay_to_live 已秒级同步至在播场次（signal=#{sig_id}, scope={source_scope}, content={clean_content[:40]!r}）"
+            )
+            return {
+                "success": True,
+                "live": True,
+                "signal_id": sig_id,
+                "content": (
+                    f"已实时记到正在进行的直播/游戏手头（便条 #{sig_id}）：{clean_content}。"
+                    "游戏侧腾出手就会去办，办完后会自动把结果同步回来。"
+                ),
+            }
+        if res.get("saved_as_promise"):
+            prom_id = res.get("promise_id")
+            return {
+                "success": True,
+                "live": False,
+                "saved_as_promise": True,
+                "promise_id": prom_id,
+                "content": (
+                    f"当前没有在开直播，已把这件事记成待兑现约定（约#{prom_id}）：{clean_content}。"
+                    "请如实告诉对方你现在没开播，先记下来下场开播再办。"
+                ),
+            }
+        return {"success": True, "live": False, "content": str(res.get("message") or "当前没有进行中的直播。")}
+
     async def refresh_once(self) -> None:
-        """执行一轮慢层与在播状态刷新，并检查是否满足跨端开播喊人条件。"""
+        """执行一轮慢层与在播状态刷新，处理待外发回执/主动发群，并检查开播喊人条件。"""
         if not self.config.plugin.enabled or self._client is None or self._cache is None:
             return
         if not self.config.server.url.strip():
@@ -531,6 +695,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         if self.config.scope.sync_private:
             vis_list.append("private")
         merged_sessions: Dict[str, Dict[str, Any]] = {}
+        merged_outbound: Dict[int, Dict[str, Any]] = {}
         any_succeeded = False
         for vis in vis_list:
             prev = self._cache.view_of(vis)
@@ -546,13 +711,44 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 for item in raw.get("active_sessions") or ():
                     if isinstance(item, dict) and item.get("checkout_id"):
                         merged_sessions[str(item["checkout_id"])] = dict(item)
+                for sig in raw.get("pending_outbound_signals") or ():
+                    if isinstance(sig, dict) and sig.get("id"):
+                        merged_outbound[int(sig["id"])] = dict(sig)
             except MaiGOClientError as exc:
                 self.ctx.logger.warning(f"后台刷新 MaiGO {vis} 上下文缓存失败（保留本地缓存）: {exc}")
         if any_succeeded:
             self._cache.set_active_sessions(list(merged_sessions.values()))
             self._maybe_start_backfill()
+        if self._signal_dispatcher is not None and merged_outbound:
+            ordered = [merged_outbound[k] for k in sorted(merged_outbound.keys())]
+            await self._signal_dispatcher.dispatch_signals(ordered, client=self._client)
         if self._go_live is not None:
             await self._go_live.observe_and_tick(self._cache.active_sessions)
+
+    async def _sse_loop(self) -> None:
+        """后台订阅 MaiGO SSE 通知流，收到完成回执或直播主动发群帧时秒级触发刷新。"""
+        backoff_s = 2.0
+        while True:
+            client = self._client
+            stream_fn = getattr(client, "stream_notifications", None) if client is not None else None
+            if not self.config.plugin.enabled or not self.config.relay.enabled or not callable(stream_fn):
+                await asyncio.sleep(5.0)
+                continue
+            try:
+                async for event_name, data in stream_fn():
+                    backoff_s = 2.0
+                    if event_name == "signal_updated" or (
+                        event_name == "session_signal" and str(data.get("direction") or "") == "from_live"
+                    ):
+                        await self.refresh_once()
+                    elif event_name == "presence_updated":
+                        await self.refresh_once()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                self.ctx.logger.debug(f"MaiGO SSE 通知流重连等待（{backoff_s:.0f}s）: {exc}")
+                await asyncio.sleep(backoff_s)
+                backoff_s = min(30.0, backoff_s * 2.0)
 
     async def run_history_backfill_once(self) -> int:
         """执行一轮历史对话回填（供测试确定性调用与人工触发）。"""

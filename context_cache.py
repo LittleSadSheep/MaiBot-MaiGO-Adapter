@@ -219,6 +219,43 @@ class SessionTracker:
         gid = self._whitelist_streams.get(session_id) or self._session_groups.get(session_id, "")
         return self._group_names.get(gid) or gid or session_id
 
+    def group_id_of(self, session_id: str) -> str:
+        """返回会话对应的已知群号；未知或私聊返回空串。"""
+        return self._whitelist_streams.get(session_id) or self._session_groups.get(session_id, "")
+
+    def last_inbound_actor_name(self, session_id: str) -> str:
+        """返回该会话最近一位非遗忘发言人的可读称呼（供实时托付默认填 requester）。"""
+        for actor in self._recent_actors.get(session_id, ()):
+            if not actor.forgotten and actor.display_name.strip():
+                return actor.display_name.strip()
+        return ""
+
+    def resolve_group_by_target(
+        self,
+        target: str,
+        *,
+        allowed_group_ids: Sequence[str],
+    ) -> Optional[str]:
+        """按群号或脱敏群名在允许集合内定位目标群号；留空时默认取第一个允许群。"""
+        allowed = [g.strip() for g in allowed_group_ids if g.strip()]
+        if not allowed:
+            return None
+        cleaned = (target or "").strip()
+        if not cleaned:
+            return allowed[0]
+        if cleaned in allowed:
+            return cleaned
+        low = cleaned.lower()
+        for gid in allowed:
+            name = (self._group_names.get(gid) or "").strip()
+            if name and name.lower() == low:
+                return gid
+        for gid in allowed:
+            name = (self._group_names.get(gid) or "").strip()
+            if name and (low in name.lower() or name.lower() in low):
+                return gid
+        return None
+
     def recent_actors_param(self, session_id: str, *, limit: int = 4) -> str:
         """构造传给 ``GET /api/v1/views/context`` 的 ``active_actors`` 查询参数。"""
         actors = [a for a in self._recent_actors.get(session_id, ()) if not a.forgotten][:limit]
@@ -425,10 +462,12 @@ def insert_stable_brief_item(items: List[Any], text: str, *, item_id: str = "mai
         "<maigo-life-brief>\n"
         "以下是关于你自己的跨端生活背景与长期记忆（今天经历与近期表态）：\n"
         f"{text.strip()}\n\n"
-        "【记忆检索分工】\n"
+        "【记忆检索与播中联动分工】\n"
         "- 本地 query_memory 仅覆盖当前群聊记录，不包含你的直播、MC 存档或 B 站经历；\n"
         "- 凡涉及往期直播细节、游戏存档进展、B 站见闻或上方未展开的历史事项，"
-        "请直接调用已在可用工具列表中的 recall_life 工具（查全部历史传 days=0，无需再用 tool_search 搜索它）查证后再答，切勿靠猜。\n"
+        "请直接调用已在可用工具列表中的 recall_life 工具（查全部历史传 days=0，无需再用 tool_search 搜索它）查证后再答，切勿靠猜；\n"
+        "- 你和正在直播/玩 MC 的你是同一个人：当你答应在当前直播/游戏里顺手帮忙办一件事或要立刻记到直播手头时，"
+        "必须在同一轮调用已在可用工具列表中的 relay_to_live 工具实时同步过去（若当前未开播会自动转为下场待兑现约定），切勿只口头答应不调用。\n"
         "</maigo-life-brief>"
     )
     new_items.insert(pos, build_context_item(wrapped, item_id=item_id, stable=True))

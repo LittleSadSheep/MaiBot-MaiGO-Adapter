@@ -1,0 +1,277 @@
+"""播中跨端信令外发调度器：将直播完成回执与直播主动冒泡交给 QQ 麦麦自然发声。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import logging
+import os
+from pathlib import Path
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .context_cache import SessionTracker
+from .maigo_client import MaiGOClient, MaiGOClientError
+
+_KEEP_HANDLED = 200
+
+
+def _default_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+@dataclass(frozen=True)
+class SignalDispatchSettings:
+    """播中实时回执与主动发群调度参数。"""
+
+    enabled: bool = True
+    platform: str = "qq"
+    self_branch_id: str = "maibot"
+    allowed_group_ids: Tuple[str, ...] = ()
+    allow_private: bool = True
+    proactive_post_cooldown_ms: int = 180_000
+
+
+class SignalDispatcher:
+    """消费 MaiGO 下发的待外发实时信令，并调用 ``maisaka.proactive.trigger`` 自然发声。
+
+    触发条件：SSE 推送或定时刷新收到 ``pending_outbound_signals`` 时触发；
+    执行顺序：按 signal_id 去重（持久化防重启重发）-> 解析原群/目标群会话 ID ->
+    对直播主动冒泡执行单群防刷屏冷却（完成回执免冷却）-> 先落盘再触发 Maisaka 主动发言
+    -> 回写 MaiGO ``mark_notified=true`` 完结外发队列。
+    """
+
+    def __init__(
+        self,
+        ctx: Any,
+        tracker: SessionTracker,
+        settings: SignalDispatchSettings,
+        *,
+        state_path: Optional[Path],
+        logger: Optional[logging.Logger] = None,
+        clock_ms: Callable[[], int] = _default_now_ms,
+    ) -> None:
+        self._ctx = ctx
+        self._tracker = tracker
+        self._settings = settings
+        self._state_path = state_path
+        self._logger = logger or logging.getLogger("plugin.maigo_adapter")
+        self._clock_ms = clock_ms
+        self._handled: List[int] = []
+        self._last_post_ms_by_group: Dict[str, int] = {}
+
+    def update_settings(self, settings: SignalDispatchSettings) -> None:
+        self._settings = settings
+
+    def load(self) -> None:
+        """加载已外发的信令编号，防止进程重启后重复向群里回执或发帖。"""
+        if self._state_path is None or not self._state_path.exists():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            self._handled = [int(x) for x in (raw.get("handled") or [])]
+        except Exception as exc:
+            self._logger.warning(f"读取跨端信令外发记录失败（{self._state_path}），从空记录开始: {exc}")
+            self._handled = []
+
+    async def dispatch_signals(
+        self,
+        signals: Sequence[Dict[str, Any]],
+        *,
+        client: Optional[MaiGOClient],
+    ) -> List[int]:
+        """依次处理一批待外发信令，返回本次实际触发发声的 signal_id 列表。"""
+        if not self._settings.enabled or not signals:
+            return []
+        triggered: List[int] = []
+        for sig in signals:
+            if not isinstance(sig, dict):
+                continue
+            sig_id = int(sig.get("id") or 0)
+            checkout_id = str(sig.get("checkout_id") or "").strip()
+            if sig_id <= 0 or not checkout_id:
+                continue
+            if sig_id in self._handled:
+                await self._ack_notified(client, checkout_id, sig_id)
+                continue
+
+            direction = str(sig.get("direction") or "").strip()
+            if direction == "to_live":
+                sent = await self._handle_receipt_signal(sig, client=client)
+            elif direction == "from_live":
+                sent = await self._handle_live_post_signal(sig, client=client)
+            else:
+                sent = False
+            if sent:
+                triggered.append(sig_id)
+        return triggered
+
+    async def _handle_receipt_signal(
+        self,
+        sig: Dict[str, Any],
+        *,
+        client: Optional[MaiGOClient],
+    ) -> bool:
+        """处理直播端对此前群聊/私聊托付事项的完成或暂缓回执。"""
+        sig_id = int(sig["id"])
+        checkout_id = str(sig["checkout_id"])
+        status = str(sig.get("status") or "").strip()
+        if status not in ("done", "deferred") or not bool(sig.get("reply_back", True)):
+            return False
+
+        source_scope = str(sig.get("source_scope") or "").strip()
+        stream_id = await self._resolve_scope_to_stream(source_scope, allow_private=self._settings.allow_private)
+        if not stream_id:
+            self._logger.warning(f"信令 #{sig_id} 找不到回执目标会话（source_scope={source_scope!r}），标记已处理")
+            self._remember(sig_id)
+            await self._ack_notified(client, checkout_id, sig_id)
+            return False
+
+        content = str(sig.get("content") or "").strip()
+        reply_note = str(sig.get("reply_note") or "").strip()
+        requester = str(sig.get("requester") or "").strip()
+        who = f"给{requester}" if requester else "之前"
+        if status == "done":
+            detail = f"（结果：{reply_note}）" if reply_note else ""
+            prompt = (
+                f"你刚刚在直播/游戏里把{who}答应办的事做完了：「{content}」{detail}。"
+                "用你自己的自然口吻顺手在群里/聊天里告诉对方一声已经弄好了。"
+            )
+        else:
+            detail = f"（原因：{reply_note}）" if reply_note else ""
+            prompt = (
+                f"你刚刚在直播/游戏里看了一下{who}答应办的事：「{content}」，眼下暂时没法马上办{detail}。"
+                "用你自己的自然口吻顺手告诉对方一声当前情况。"
+            )
+
+        self._remember(sig_id)
+        ok = await self._trigger_proactive(
+            stream_id,
+            prompt,
+            reason="maigo_signal_receipt",
+            metadata={"source": "maigo", "signal_id": sig_id, "checkout_id": checkout_id, "status": status},
+        )
+        await self._ack_notified(client, checkout_id, sig_id)
+        return ok
+
+    async def _handle_live_post_signal(
+        self,
+        sig: Dict[str, Any],
+        *,
+        client: Optional[MaiGOClient],
+    ) -> bool:
+        """处理直播/游戏期间麦麦主动向群里发声的请求（带单群防刷屏冷却）。"""
+        sig_id = int(sig["id"])
+        checkout_id = str(sig["checkout_id"])
+        target_scope = str(sig.get("target_scope") or "").strip()
+        allowed = self._settings.allowed_group_ids
+        group_id = self._tracker.resolve_group_by_target(target_scope, allowed_group_ids=allowed)
+        if not group_id:
+            self._logger.warning(f"直播主动发群信令 #{sig_id} 未匹配到允许的群（target={target_scope!r}），跳过")
+            self._remember(sig_id)
+            await self._ack_notified(client, checkout_id, sig_id)
+            return False
+
+        now = self._clock_ms()
+        cooldown = max(0, int(self._settings.proactive_post_cooldown_ms))
+        last_ts = self._last_post_ms_by_group.get(group_id, -cooldown - 1)
+        if cooldown > 0 and now - last_ts < cooldown:
+            self._logger.info(f"直播主动发群信令 #{sig_id} 命中群 {group_id} 冷却窗口，跳过防刷屏")
+            self._remember(sig_id)
+            await self._ack_notified(client, checkout_id, sig_id)
+            return False
+
+        stream_id = await self._resolve_group_to_stream(group_id)
+        if not stream_id:
+            self._logger.warning(f"直播主动发群信令 #{sig_id} 解析群 {group_id} 会话失败，跳过")
+            self._remember(sig_id)
+            await self._ack_notified(client, checkout_id, sig_id)
+            return False
+
+        content = str(sig.get("content") or "").strip()
+        prompt = (
+            f"你此刻正在直播/玩游戏，刚顺手切到副屏想在群里跟大家说一句：「{content}」。"
+            "用你自己的自然口吻直接发出来，简短自然、不要带系统腔。"
+        )
+        self._last_post_ms_by_group[group_id] = now
+        self._remember(sig_id)
+        ok = await self._trigger_proactive(
+            stream_id,
+            prompt,
+            reason="maigo_live_post",
+            metadata={"source": "maigo", "signal_id": sig_id, "checkout_id": checkout_id},
+        )
+        await self._ack_notified(client, checkout_id, sig_id)
+        return ok
+
+    async def _resolve_scope_to_stream(self, scope: str, *, allow_private: bool) -> Optional[str]:
+        if scope.startswith("group:"):
+            gid = scope[6:].strip()
+            if self._settings.allowed_group_ids and gid not in self._settings.allowed_group_ids:
+                return None
+            return await self._resolve_group_to_stream(gid)
+        if scope.startswith("private:"):
+            return scope[8:].strip() if allow_private else None
+        if scope.startswith("stream:"):
+            return scope[7:].strip() or None
+        return None
+
+    async def _resolve_group_to_stream(self, group_id: str) -> Optional[str]:
+        if not group_id:
+            return None
+        try:
+            raw = await self._ctx.chat.get_stream_by_group_id(group_id, platform=self._settings.platform)
+        except Exception as exc:
+            self._logger.warning(f"查询群 {group_id} 会话失败: {exc}")
+            return None
+        stream = raw.get("stream") if isinstance(raw, dict) and isinstance(raw.get("stream"), dict) else raw
+        if isinstance(stream, dict) and stream.get("stream_id"):
+            return str(stream["stream_id"])
+        return None
+
+    async def _trigger_proactive(
+        self,
+        stream_id: str,
+        request: str,
+        *,
+        reason: str,
+        metadata: Dict[str, Any],
+    ) -> bool:
+        try:
+            res = await self._ctx.maisaka.proactive.trigger(
+                stream_id,
+                request,
+                reason=reason,
+                priority="高",
+                metadata=metadata,
+            )
+        except Exception as exc:
+            self._logger.error(f"触发跨端实时主动发言失败（stream={stream_id}, reason={reason}）: {exc}", exc_info=True)
+            return False
+        if isinstance(res, dict) and res.get("success") is True:
+            self._logger.info(f"已触发跨端实时主动发言（stream={stream_id}, reason={reason}, meta={metadata}）")
+            return True
+        self._logger.warning(f"跨端实时主动发言未被宿主受理（stream={stream_id}, reason={reason}）: {res}")
+        return False
+
+    async def _ack_notified(self, client: Optional[MaiGOClient], checkout_id: str, signal_id: int) -> None:
+        if client is None:
+            return
+        try:
+            await client.patch_signal(checkout_id, signal_id, {"mark_notified": True})
+        except MaiGOClientError as exc:
+            self._logger.warning(f"回写信令 #{signal_id} 外发确认失败（不影响已发消息）: {exc}")
+
+    def _remember(self, signal_id: int) -> None:
+        if signal_id not in self._handled:
+            self._handled.append(signal_id)
+        del self._handled[:-_KEEP_HANDLED]
+        if self._state_path is None:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"handled": self._handled}, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._state_path)
+        except OSError as exc:
+            self._logger.error(f"保存跨端信令外发记录失败（{self._state_path}）: {exc}")

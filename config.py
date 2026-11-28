@@ -126,6 +126,31 @@ class GoLiveNotifyConfig(PluginConfigBase):
     )
 
 
+class RelayConfig(PluginConfigBase):
+    """播中双向实时转达、完成回执与直播主动冒泡配置。"""
+
+    __ui_label__ = "播中实时互通"
+
+    enabled: bool = Field(default=True, description="是否启用播中向直播实时转达事项、接收完成回执与直播主动发群")
+    allowed_group_ids: List[str] = Field(
+        default_factory=list,
+        description="允许实时向直播递活及接收直播主动冒泡的群号列表；留空时默认跟随 scope.group_ids（全部互通群）",
+    )
+    allow_private: bool = Field(
+        default=True,
+        description="是否允许私聊答应的事项实时递给直播（服务端会自动脱敏发起人身份，不向公开直播泄露隐私）",
+    )
+    proactive_post_cooldown_ms: int = Field(
+        default=180_000,
+        ge=0,
+        description="直播端主动向同一群冒泡的冷却间隔（毫秒，默认 3 分钟；完成回执不受该冷却阻挡）",
+    )
+    sse_enabled: bool = Field(
+        default=True,
+        description="是否建立 MaiGO SSE 长连接以秒级接收完成回执与直播主动发群（断线自动重连并由轮询兜底）",
+    )
+
+
 class BackfillConfig(PluginConfigBase):
     """首次连通或新增白名单群聊时的低速历史对话回填配置。"""
 
@@ -148,4 +173,5 @@ class MaiGOAdapterConfig(PluginConfigBase):
     injection: InjectionConfig = Field(default_factory=InjectionConfig)
     speech_buffer: SpeechBufferConfig = Field(default_factory=SpeechBufferConfig)
     go_live: GoLiveNotifyConfig = Field(default_factory=GoLiveNotifyConfig)
+    relay: RelayConfig = Field(default_factory=RelayConfig)
     backfill: BackfillConfig = Field(default_factory=BackfillConfig)
