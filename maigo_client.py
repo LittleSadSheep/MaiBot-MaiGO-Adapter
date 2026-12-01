@@ -192,6 +192,19 @@ class HttpMaiGOClient:
         except httpx.HTTPError as exc:
             raise MaiGOClientError(f"更新 MaiGO 实时信令失败: {exc}") from exc
 
+    async def download_media(self, media_id: str) -> bytes:
+        """从 MaiGO 拉取跨端临时中转图片的原始字节（JPEG/PNG）。"""
+        clean_id = (media_id or "").strip()
+        if not self._base_url or not clean_id:
+            raise MaiGOClientError("MaiGO 服务端地址或 media_id 为空")
+        client = self._get_client()
+        try:
+            resp = await client.get(f"/api/v1/media/{clean_id}")
+            resp.raise_for_status()
+            return bytes(resp.content)
+        except httpx.HTTPError as exc:
+            raise MaiGOClientError(f"从 MaiGO 拉取临时图片失败 ({clean_id}): {exc}") from exc
+
     async def stream_notifications(self) -> AsyncIterator[Tuple[str, Dict[str, Any]]]:
         """订阅 MaiGO SSE 通知流，逐帧产出 ``(event_type, data_dict)``（自动忽略保活注释帧）。"""
         if not self._base_url:

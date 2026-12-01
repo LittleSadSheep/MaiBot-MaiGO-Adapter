@@ -36,6 +36,7 @@ class _StubMaiGOClient:
         self.recall_calls: List[Dict[str, Any]] = []
         self.relay_calls: List[Dict[str, Any]] = []
         self.patch_calls: List[Dict[str, Any]] = []
+        self.media_blobs: Dict[str, bytes] = {}
         self.relay_response: Dict[str, Any] = {
             "ok": True,
             "live": True,
@@ -184,6 +185,13 @@ class _StubMaiGOClient:
             raise plugin_mod.MaiGOClientError("network down")
         self.patch_calls.append({"checkout_id": checkout_id, "signal_id": signal_id, "payload": dict(payload)})
         return {"id": signal_id, "checkout_id": checkout_id, **payload}
+
+    async def download_media(self, media_id: str) -> bytes:
+        if self.fail_network:
+            raise plugin_mod.MaiGOClientError("network down")
+        if media_id not in self.media_blobs:
+            raise plugin_mod.MaiGOClientError(f"missing media {media_id}")
+        return self.media_blobs[media_id]
 
     async def close(self) -> None:
         return None
@@ -782,5 +790,96 @@ async def test_relay_to_live_tool_and_outbound_receipt_post_dispatch() -> None:
         await plugin2.refresh_once()
         assert len(host.trigger_calls) == 2
         await plugin2.on_unload()
+    finally:
+        await plugin.on_unload()
+
+
+async def test_relay_idea_cooldown_and_live_photo_separate_send() -> None:
+    """验证群友轻量点子冷却限流、不转正约定，以及直播晒图与凭证图回执按先图后文发送并同步 Maisaka 历史。"""
+    import base64
+
+    clock = ManualClock(30_000_000)
+    host = FakeHost()
+    stub = _StubMaiGOClient()
+    fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x22" * 64
+    stub.media_blobs["1795900000000-abcdef123456.jpg"] = fake_jpg
+
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: stub, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config(group_ids=[WHITELIST_GROUP_ID], sync_private=True)
+    await plugin.on_load()
+
+    try:
+        # 1. 白名单群发送轻量点子（idea）：不强求回执、离线不转约定，且受冷却限制防刷屏
+        idea1 = await plugin.handle_relay_to_live(
+            content="群友提议给飞艇机头加一盏探照灯",
+            kind="idea",
+            group_id=WHITELIST_GROUP_ID,
+            stream_id=WHITELIST_STREAM_ID,
+        )
+        assert idea1["success"] is True and idea1["kind"] == "idea"
+        assert stub.relay_calls[-1]["kind"] == "idea"
+        assert stub.relay_calls[-1]["reply_back"] is False
+        assert stub.relay_calls[-1]["fallback_to_promise"] is False
+
+        idea2 = await plugin.handle_relay_to_live(
+            content="紧接着再递第二个点子",
+            kind="idea",
+            group_id=WHITELIST_GROUP_ID,
+            stream_id=WHITELIST_STREAM_ID,
+        )
+        assert idea2["success"] is False and "点子" in idea2["error"]
+
+        # 超过 2 分钟冷却后允许再次投递
+        clock.advance(130_000)
+        idea3 = await plugin.handle_relay_to_live(
+            content="过会儿又想到顺手做个风向标",
+            kind="idea",
+            group_id=WHITELIST_GROUP_ID,
+            stream_id=WHITELIST_STREAM_ID,
+        )
+        assert idea3["success"] is True and idea3["kind"] == "idea"
+
+        # 2. 直播主动晒图 + 完成回执附凭证图：均先走 send.image(sync_to_maisaka_history=True) 单独发图，再触发文字消息
+        stub.context_by_vis["group"]["pending_outbound_signals"] = [
+            {
+                "id": 201,
+                "checkout_id": "chk-photo-1",
+                "direction": "from_live",
+                "kind": "post",
+                "source_branch": "amaidesu",
+                "target_branch": "maibot",
+                "target_scope": WHITELIST_GROUP_NAME,
+                "content": "刚切航空学视角拍了张飞艇全景！",
+                "media_id": "1795900000000-abcdef123456.jpg",
+                "status": "pending",
+            },
+            {
+                "id": 202,
+                "checkout_id": "chk-photo-1",
+                "direction": "to_live",
+                "kind": "action",
+                "source_branch": "maibot",
+                "source_scope": f"group:{WHITELIST_GROUP_ID}",
+                "requester": "群友乙",
+                "content": "往终端放一桶水",
+                "media_id": "1795900000000-abcdef123456.jpg",
+                "reply_back": True,
+                "status": "done",
+                "reply_note": "放好啦，给你截了终端界面",
+            },
+        ]
+        await plugin.refresh_once()
+
+        assert len(host.image_calls) == 2
+        assert host.image_calls[0]["stream_id"] == WHITELIST_STREAM_ID
+        assert host.image_calls[0]["sync_to_maisaka_history"] is True
+        assert base64.b64decode(host.image_calls[0]["image_base64"]) == fake_jpg
+
+        assert len(host.trigger_calls) == 2
+        assert host.trigger_calls[0]["metadata"]["photo_sent"] is True
+        assert "刚刚顺手往群里发了一张游戏截图" in host.trigger_calls[0]["intent"]
+        assert host.trigger_calls[1]["metadata"]["photo_sent"] is True
+        assert "已经把游戏现场截图发进群里" in host.trigger_calls[1]["intent"]
     finally:
         await plugin.on_unload()

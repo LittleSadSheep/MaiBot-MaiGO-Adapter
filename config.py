@@ -143,7 +143,12 @@ class RelayConfig(PluginConfigBase):
     proactive_post_cooldown_ms: int = Field(
         default=180_000,
         ge=0,
-        description="直播端主动向同一群冒泡的冷却间隔（毫秒，默认 3 分钟；完成回执不受该冷却阻挡）",
+        description="直播端主动向同一群冒泡或晒图的冷却间隔（毫秒，默认 3 分钟；完成回执及凭证图不受该冷却阻挡）",
+    )
+    idea_cooldown_ms: int = Field(
+        default=120_000,
+        ge=0,
+        description="通过 relay_to_live(kind='idea') 向直播递群友轻量点子的冷却间隔（毫秒，默认 2 分钟，防刷屏）",
     )
     sse_enabled: bool = Field(
         default=True,

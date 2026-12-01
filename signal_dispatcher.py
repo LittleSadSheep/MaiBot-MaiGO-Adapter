@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import base64
 import json
 import logging
 import os
@@ -130,29 +131,40 @@ class SignalDispatcher:
         content = str(sig.get("content") or "").strip()
         reply_note = str(sig.get("reply_note") or "").strip()
         requester = str(sig.get("requester") or "").strip()
+        media_id = str(sig.get("media_id") or "").strip()
         who = f"给{requester}" if requester else "之前"
+
+        # 先落盘防重；若附带游戏凭证截图则先单独发图并同步进 Maisaka 历史，再紧跟自然文字回执
+        self._remember(sig_id)
+        photo_sent = await self._maybe_send_media(stream_id, media_id, client=client)
+        photo_clause = "你刚刚已经把游戏现场截图发进群里了，紧接着" if photo_sent else ""
         if status == "done":
             detail = f"（结果：{reply_note}）" if reply_note else ""
             prompt = (
                 f"你刚刚在直播/游戏里把{who}答应办的事做完了：「{content}」{detail}。"
-                "用你自己的自然口吻顺手在群里/聊天里告诉对方一声已经弄好了。"
+                f"{photo_clause}用你自己的自然口吻顺手在群里/聊天里告诉对方一声已经弄好了。"
             )
         else:
             detail = f"（原因：{reply_note}）" if reply_note else ""
             prompt = (
                 f"你刚刚在直播/游戏里看了一下{who}答应办的事：「{content}」，眼下暂时没法马上办{detail}。"
-                "用你自己的自然口吻顺手告诉对方一声当前情况。"
+                f"{photo_clause}用你自己的自然口吻顺手告诉对方一声当前情况。"
             )
 
-        self._remember(sig_id)
         ok = await self._trigger_proactive(
             stream_id,
             prompt,
             reason="maigo_signal_receipt",
-            metadata={"source": "maigo", "signal_id": sig_id, "checkout_id": checkout_id, "status": status},
+            metadata={
+                "source": "maigo",
+                "signal_id": sig_id,
+                "checkout_id": checkout_id,
+                "status": status,
+                "photo_sent": photo_sent,
+            },
         )
         await self._ack_notified(client, checkout_id, sig_id)
-        return ok
+        return ok or photo_sent
 
     async def _handle_live_post_signal(
         self,
@@ -160,12 +172,15 @@ class SignalDispatcher:
         *,
         client: Optional[MaiGOClient],
     ) -> bool:
-        """处理直播/游戏期间麦麦主动向群里发声的请求（带单群防刷屏冷却）。"""
+        """处理直播/游戏期间麦麦主动向群里发声或晒图的请求（带单群防刷屏冷却）。"""
         sig_id = int(sig["id"])
         checkout_id = str(sig["checkout_id"])
         target_scope = str(sig.get("target_scope") or "").strip()
         allowed = self._settings.allowed_group_ids
         group_id = self._tracker.resolve_group_by_target(target_scope, allowed_group_ids=allowed)
+        if not group_id and target_scope and hasattr(self._tracker, "ensure_groups_resolved"):
+            await self._tracker.ensure_groups_resolved()
+            group_id = self._tracker.resolve_group_by_target(target_scope, allowed_group_ids=allowed)
         if not group_id:
             self._logger.warning(f"直播主动发群信令 #{sig_id} 未匹配到允许的群（target={target_scope!r}），跳过")
             self._remember(sig_id)
@@ -189,20 +204,64 @@ class SignalDispatcher:
             return False
 
         content = str(sig.get("content") or "").strip()
-        prompt = (
-            f"你此刻正在直播/玩游戏，刚顺手切到副屏想在群里跟大家说一句：「{content}」。"
-            "用你自己的自然口吻直接发出来，简短自然、不要带系统腔。"
-        )
+        media_id = str(sig.get("media_id") or "").strip()
         self._last_post_ms_by_group[group_id] = now
         self._remember(sig_id)
+
+        # 单独发图 + 紧跟自然文字：先把游戏截图发出并同步到 Maisaka 历史，随后唤醒 Maisaka 自然接话
+        photo_sent = await self._maybe_send_media(stream_id, media_id, client=client)
+        if photo_sent:
+            prompt = (
+                f"你此刻正在直播/玩游戏，刚刚顺手往群里发了一张游戏截图，想紧接着跟大家说一句：「{content}」。"
+                "用你自己的自然口吻顺手补一两句配文直接发出来，不用再重复发图，简短自然、不要带系统腔。"
+            )
+        else:
+            prompt = (
+                f"你此刻正在直播/玩游戏，刚顺手切到副屏想在群里跟大家说一句：「{content}」。"
+                "用你自己的自然口吻直接发出来，简短自然、不要带系统腔。"
+            )
         ok = await self._trigger_proactive(
             stream_id,
             prompt,
             reason="maigo_live_post",
-            metadata={"source": "maigo", "signal_id": sig_id, "checkout_id": checkout_id},
+            metadata={"source": "maigo", "signal_id": sig_id, "checkout_id": checkout_id, "photo_sent": photo_sent},
         )
         await self._ack_notified(client, checkout_id, sig_id)
-        return ok
+        return ok or photo_sent
+
+    async def _maybe_send_media(
+        self,
+        stream_id: str,
+        media_id: str,
+        *,
+        client: Optional[MaiGOClient],
+    ) -> bool:
+        """若信令附带临时图片引用，从 MaiGO 拉取后调用 send.image 单独发出并同步至 Maisaka 历史。"""
+        if not media_id or client is None:
+            return False
+        download_fn = getattr(client, "download_media", None)
+        if not callable(download_fn):
+            return False
+        try:
+            raw_bytes = await download_fn(media_id)
+            if not raw_bytes:
+                return False
+            image_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            res = await self._ctx.send.image(
+                image_b64,
+                stream_id,
+                sync_to_maisaka_history=True,
+                maisaka_source_kind="maigo_live_photo",
+            )
+            sent = bool(res.get("sent", True)) if isinstance(res, dict) else bool(res)
+            if sent:
+                self._logger.info(f"已向会话 {stream_id} 发送直播游戏截图（media_id={media_id}, {len(raw_bytes)}B）")
+            else:
+                self._logger.warning(f"向会话 {stream_id} 发送直播游戏截图未成功（media_id={media_id}）: {res}")
+            return sent
+        except Exception as exc:
+            self._logger.warning(f"拉取或发送直播游戏截图失败（media_id={media_id}，继续发文字）: {exc}")
+            return False
 
     async def _resolve_scope_to_stream(self, scope: str, *, allow_private: bool) -> Optional[str]:
         if scope.startswith("group:"):

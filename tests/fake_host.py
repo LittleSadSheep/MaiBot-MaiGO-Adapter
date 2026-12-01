@@ -63,6 +63,7 @@ class FakeHost:
             },
         }
         self.trigger_calls: List[Dict[str, Any]] = []
+        self.image_calls: List[Dict[str, Any]] = []
         self.config: Dict[str, Any] = {"bot.nickname": "麦麦"}
         self.data_dir = Path(tempfile.mkdtemp(prefix="maigo-adapter-test-"))
 
@@ -88,6 +89,9 @@ class FakeHost:
         if capability == "maisaka.proactive.trigger":
             self.trigger_calls.append(dict(args))
             return {"success": True, "queued": True, "stream_id": args.get("stream_id")}
+        if capability == "send.image":
+            self.image_calls.append(dict(args))
+            return {"sent": True, "message_id": f"img-{len(self.image_calls)}"}
         if capability == "config.get":
             return {"success": True, "value": self.config.get(args["key"], args.get("default"))}
         raise AssertionError(f"未预期能力调用: {capability}")

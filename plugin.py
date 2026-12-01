@@ -550,33 +550,34 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
     @Tool(
         "relay_to_live",
         description=(
-            "将你在当前群聊/私聊中答应要在正在进行的直播或 MC 游戏里顺手办理的事项，或需要立刻记到主屏手头的提醒，"
-            "秒级同步到直播/游戏侧。若当前正在开播，直播与游戏端 1 秒内就会收到并安排执行，办完后自动把结果回传到本会话；"
-            "若当前未开播，会自动记为跨端待兑现约定留到下场开播并如实告诉你。"
+            "将你在当前群聊/私聊中答应要在正在进行的直播/MC 游戏里办的事项（kind='action'），"
+            "或者你在群里看到觉得有意思、想顺手递给直播参考的轻量想法（kind='idea'），实时同步到直播/游戏侧。"
+            "kind='action' 会在播中安排执行并办完自动回传结果，未开播则自动记成下场待兑现约定；"
+            "kind='idea' 仅作轻量灵感参考（权重低于直播间 SC，不强制执行、不转约定，请自己筛选后再递，勿刷屏）。"
         ),
         parameters=[
             ToolParameterInfo(
                 name="content",
                 param_type=ToolParamType.STRING,
-                description="简明具体的事项内容（例如「往营地共用 AE 网络放一桶水」「去看看西边仓库的机器」）",
+                description="简明具体的内容（action 写清楚要办的事；idea 用你自己的话提炼成一句轻量点子，勿照搬整段群聊）",
                 required=True,
             ),
             ToolParameterInfo(
                 name="kind",
                 param_type=ToolParamType.STRING,
-                description="事项类型：action（需要在直播/游戏里动手办的事，默认）或 note（仅顺口记住的提醒）",
+                description="类型：action（亲口答应要动手办的托付，默认）、idea（群友启发你的轻量点子/灵感，权重低于 SC）或 note（顺口提醒）",
                 required=False,
             ),
             ToolParameterInfo(
                 name="requester",
                 param_type=ToolParamType.STRING,
-                description="拜托这件事的人的可读称呼（不要填数字账号；留空自动取当前对话者）",
+                description="提出这件事的人的可读称呼（不要填数字账号；留空自动取当前对话者）",
                 required=False,
             ),
             ToolParameterInfo(
                 name="reply_back",
                 param_type=ToolParamType.BOOLEAN,
-                description="办完或暂时办不了时，是否顺手回到本会话告诉对方结果，默认 true",
+                description="仅对 action 生效：办完或暂时办不了时是否自动回到本会话告知结果，默认 true（idea 不触发强制回执）",
                 required=False,
             ),
         ],
@@ -590,15 +591,15 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         reply_back: Any = True,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """将麦麦确认答应的实时事项秒级写入 MaiGO 场次信令，触发直播/MC 侧立即感知。"""
+        """将麦麦确认答应的实时事项或主动筛选的轻量群友点子秒级写入 MaiGO 场次信令。"""
         if not self.config.plugin.enabled or not self.config.relay.enabled or self._client is None:
             return {"success": False, "error": "播中实时同步未启用"}
         clean_content = " ".join(str(content or "").split()).strip()
         if not clean_content:
-            return {"success": False, "error": "请写明要记到直播/游戏手头的具体事项"}
+            return {"success": False, "error": "请写明要递到直播/游戏侧的具体事项或想法"}
 
         clean_kind = str(kind or "action").strip().lower()
-        if clean_kind not in ("action", "note"):
+        if clean_kind not in ("action", "idea", "note"):
             clean_kind = "action"
 
         group_id = str(kwargs.get("group_id") or "").strip()
@@ -629,11 +630,23 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             vis = "group"
             source_scope = f"stream:{stream_id}" if stream_id else ""
 
+        # 对群友轻量想法（idea）做温和冷却，防止群里起哄高频干扰正在推进的直播主线
+        now_ms = int(self._clock_ms())
+        if clean_kind == "idea":
+            idea_cd = max(0, int(self.config.relay.idea_cooldown_ms))
+            last_idea = getattr(self, "_last_idea_relay_ms", -idea_cd - 1)
+            if idea_cd > 0 and now_ms - last_idea < idea_cd:
+                return {
+                    "success": False,
+                    "error": "刚才已经给直播递过一个群友点子了，先让直播消化一会儿再递新想法。",
+                }
+
         req_name = str(requester or "").strip()
         if not req_name and stream_id and self._tracker is not None:
             req_name = self._tracker.last_inbound_actor_name(stream_id)
 
         branch_id = (self.config.server.branch_id or "maibot").strip().lower()
+        is_idea = clean_kind == "idea"
         payload: Dict[str, Any] = {
             "direction": "to_live",
             "kind": clean_kind,
@@ -642,8 +655,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             "visibility": vis,
             "requester": req_name[:64],
             "content": clean_content[:800],
-            "reply_back": bool(reply_back),
-            "fallback_to_promise": True,
+            "reply_back": False if is_idea else bool(reply_back),
+            "fallback_to_promise": False if is_idea else True,
         }
         try:
             res = await self._client.relay_signal(payload)
@@ -656,12 +669,28 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         if res.get("live"):
             sig = res.get("signal") if isinstance(res.get("signal"), dict) else {}
             sig_id = sig.get("id")
+            if is_idea:
+                self._last_idea_relay_ms = now_ms
+                self.ctx.logger.info(
+                    f"relay_to_live(idea) 已轻量化送达在播场次（signal=#{sig_id}, scope={source_scope}, content={clean_content[:40]!r}）"
+                )
+                return {
+                    "success": True,
+                    "live": True,
+                    "kind": "idea",
+                    "signal_id": sig_id,
+                    "content": (
+                        f"已把这个轻量想法顺手递给直播侧参考（#{sig_id}）：{clean_content}。"
+                        "直播侧会按当时节奏和 SC 优先顺序自己决定要不要顺手试试，不保证一定会做。"
+                    ),
+                }
             self.ctx.logger.info(
                 f"relay_to_live 已秒级同步至在播场次（signal=#{sig_id}, scope={source_scope}, content={clean_content[:40]!r}）"
             )
             return {
                 "success": True,
                 "live": True,
+                "kind": clean_kind,
                 "signal_id": sig_id,
                 "content": (
                     f"已实时记到正在进行的直播/游戏手头（便条 #{sig_id}）：{clean_content}。"

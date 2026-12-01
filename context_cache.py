@@ -281,6 +281,10 @@ class SessionTracker:
         """返回该会话最近一句未遗忘入站纯文本（用于规划前置高置信度跨端预召回）。"""
         return self._last_inbound_raw.get(session_id, "")
 
+    async def ensure_groups_resolved(self) -> None:
+        """确保已向宿主查询过白名单群的群名与 stream_id，避免重启后首次按群名发群/晒图漏匹配。"""
+        await self._resolve_missing_groups()
+
     async def _resolve_missing_groups(self) -> None:
         now = self._clock_ms()
         known_groups = set(self._whitelist_streams.values())
@@ -466,8 +470,9 @@ def insert_stable_brief_item(items: List[Any], text: str, *, item_id: str = "mai
         "- 本地 query_memory 仅覆盖当前群聊记录，不包含你的直播、MC 存档或 B 站经历；\n"
         "- 凡涉及往期直播细节、游戏存档进展、B 站见闻或上方未展开的历史事项，"
         "请直接调用已在可用工具列表中的 recall_life 工具（查全部历史传 days=0，无需再用 tool_search 搜索它）查证后再答，切勿靠猜；\n"
-        "- 你和正在直播/玩 MC 的你是同一个人：当你答应在当前直播/游戏里顺手帮忙办一件事或要立刻记到直播手头时，"
-        "必须在同一轮调用已在可用工具列表中的 relay_to_live 工具实时同步过去（若当前未开播会自动转为下场待兑现约定），切勿只口头答应不调用。\n"
+        "- 你和正在直播/玩 MC 的你是同一个人：当你答应在当前直播/游戏里顺手帮忙办一件事时，"
+        "必须在同一轮调用已在可用工具列表中的 relay_to_live 工具（kind='action'）实时同步过去（未开播会自动转为下场待兑现约定），切勿只口头答应不调用；\n"
+        "- 若正在直播期间群里有人聊到有趣点子或建议、你自己觉得挺好玩想顺手在直播里参考试试，可主动调用 relay_to_live（kind='idea'）提炼一句话递过去（权重低于直播间 SC，不会打断当前主线，切勿原样照搬刷屏群聊）。\n"
         "</maigo-life-brief>"
     )
     new_items.insert(pos, build_context_item(wrapped, item_id=item_id, stable=True))
