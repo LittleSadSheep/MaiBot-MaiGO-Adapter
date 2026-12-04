@@ -8,17 +8,12 @@ import json
 import logging
 import os
 from pathlib import Path
-import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .context_cache import SessionTracker
 from .maigo_client import MaiGOClient, MaiGOClientError
 
 _KEEP_HANDLED = 200
-
-
-def _default_now_ms() -> int:
-    return int(time.time() * 1000)
 
 
 @dataclass(frozen=True)
@@ -30,7 +25,6 @@ class SignalDispatchSettings:
     self_branch_id: str = "maibot"
     allowed_group_ids: Tuple[str, ...] = ()
     allow_private: bool = True
-    proactive_post_cooldown_ms: int = 180_000
 
 
 class SignalDispatcher:
@@ -38,8 +32,11 @@ class SignalDispatcher:
 
     触发条件：SSE 推送或定时刷新收到 ``pending_outbound_signals`` 时触发；
     执行顺序：按 signal_id 去重（持久化防重启重发）-> 解析原群/目标群会话 ID ->
-    对直播主动冒泡执行单群防刷屏冷却（完成回执免冷却）-> 先落盘再触发 Maisaka 主动发言
-    -> 回写 MaiGO ``mark_notified=true`` 完结外发队列。
+    先落盘再触发 Maisaka 主动发言 -> 回写 MaiGO ``mark_notified=true`` 完结外发队列。
+
+    直播端主动发群不设任何频率上限：麦麦在游戏里卡住时要把问题赶紧说出来，
+    而丢一条主动发群的代价是问题无声消失、没人知道她卡过，比刷屏更贵；
+    发多发少由直播端工具的克制使用约定和 Maisaka 自己决定要不要开口来约束。
     """
 
     def __init__(
@@ -50,16 +47,13 @@ class SignalDispatcher:
         *,
         state_path: Optional[Path],
         logger: Optional[logging.Logger] = None,
-        clock_ms: Callable[[], int] = _default_now_ms,
     ) -> None:
         self._ctx = ctx
         self._tracker = tracker
         self._settings = settings
         self._state_path = state_path
         self._logger = logger or logging.getLogger("plugin.maigo_adapter")
-        self._clock_ms = clock_ms
         self._handled: List[int] = []
-        self._last_post_ms_by_group: Dict[str, int] = {}
 
     def update_settings(self, settings: SignalDispatchSettings) -> None:
         self._settings = settings
@@ -172,7 +166,7 @@ class SignalDispatcher:
         *,
         client: Optional[MaiGOClient],
     ) -> bool:
-        """处理直播/游戏期间麦麦主动向群里发声或晒图的请求（带单群防刷屏冷却）。"""
+        """处理直播/游戏期间麦麦主动向群里发声或晒图的请求。"""
         sig_id = int(sig["id"])
         checkout_id = str(sig["checkout_id"])
         target_scope = str(sig.get("target_scope") or "").strip()
@@ -187,15 +181,6 @@ class SignalDispatcher:
             await self._ack_notified(client, checkout_id, sig_id)
             return False
 
-        now = self._clock_ms()
-        cooldown = max(0, int(self._settings.proactive_post_cooldown_ms))
-        last_ts = self._last_post_ms_by_group.get(group_id, -cooldown - 1)
-        if cooldown > 0 and now - last_ts < cooldown:
-            self._logger.info(f"直播主动发群信令 #{sig_id} 命中群 {group_id} 冷却窗口，跳过防刷屏")
-            self._remember(sig_id)
-            await self._ack_notified(client, checkout_id, sig_id)
-            return False
-
         stream_id = await self._resolve_group_to_stream(group_id)
         if not stream_id:
             self._logger.warning(f"直播主动发群信令 #{sig_id} 解析群 {group_id} 会话失败，跳过")
@@ -205,7 +190,6 @@ class SignalDispatcher:
 
         content = str(sig.get("content") or "").strip()
         media_id = str(sig.get("media_id") or "").strip()
-        self._last_post_ms_by_group[group_id] = now
         self._remember(sig_id)
 
         # 单独发图 + 紧跟自然文字：先把游戏截图发出并同步到 Maisaka 历史，随后唤醒 Maisaka 自然接话

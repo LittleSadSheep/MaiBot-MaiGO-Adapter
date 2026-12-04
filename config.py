@@ -140,11 +140,6 @@ class RelayConfig(PluginConfigBase):
         default=True,
         description="是否允许私聊答应的事项实时递给直播（服务端会自动脱敏发起人身份，不向公开直播泄露隐私）",
     )
-    proactive_post_cooldown_ms: int = Field(
-        default=180_000,
-        ge=0,
-        description="直播端主动向同一群冒泡或晒图的冷却间隔（毫秒，默认 3 分钟；完成回执及凭证图不受该冷却阻挡）",
-    )
     idea_cooldown_ms: int = Field(
         default=120_000,
         ge=0,

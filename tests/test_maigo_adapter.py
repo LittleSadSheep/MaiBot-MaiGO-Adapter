@@ -677,7 +677,7 @@ async def test_startup_history_backfill_scope_filtering_and_new_group_incrementa
 
 
 async def test_relay_to_live_tool_and_outbound_receipt_post_dispatch() -> None:
-    """端到端覆盖 relay_to_live 实时托付、离线转约定兜底、完成回执与直播主动发群及防重冷却。"""
+    """端到端覆盖 relay_to_live 实时托付、离线转约定兜底、完成回执与直播主动发群及防重。"""
     clock = ManualClock(20_000_000)
     host = FakeHost()
     stub = _StubMaiGOClient()
@@ -732,7 +732,7 @@ async def test_relay_to_live_tool_and_outbound_receipt_post_dispatch() -> None:
         )
         assert res_off["success"] is True and res_off["saved_as_promise"] is True and "约#88" in res_off["content"]
 
-        # 4. 服务端下发待外发信令：1 条完成回执 + 2 条直播主动发群（同群第二条应命中冷却跳过）
+        # 4. 服务端下发待外发信令：1 条完成回执 + 2 条直播主动发群（同群第二条也照发，主动发群不设冷却）
         stub.context_by_vis["group"]["pending_outbound_signals"] = [
             {
                 "id": 101,
@@ -766,17 +766,19 @@ async def test_relay_to_live_tool_and_outbound_receipt_post_dispatch() -> None:
                 "source_branch": "amaidesu",
                 "target_branch": "maibot",
                 "target_scope": WHITELIST_GROUP_NAME,
-                "content": "紧接着再发一条（应被冷却拦住）",
+                "content": "紧接着再发一条（也应发出去）",
                 "status": "pending",
             },
         ]
         await plugin.refresh_once()
-        # 应触发 2 次主动发言：#101 完成回执 + #102 首条主动冒泡；#103 命中冷却被跳过，但 3 条都已回写 mark_notified
-        assert len(host.trigger_calls) == 2
+        # 应触发 3 次主动发言：#101 完成回执 + #102、#103 两条主动冒泡，3 条都已回写 mark_notified
+        assert len(host.trigger_calls) == 3
         assert host.trigger_calls[0]["reason"] == "maigo_signal_receipt"
         assert "已经舀水存进终端啦" in host.trigger_calls[0]["intent"]
         assert host.trigger_calls[1]["reason"] == "maigo_live_post"
         assert "第一块合金锭" in host.trigger_calls[1]["intent"]
+        assert host.trigger_calls[2]["reason"] == "maigo_live_post"
+        assert "紧接着再发一条" in host.trigger_calls[2]["intent"]
         assert [c["signal_id"] for c in stub.patch_calls] == [101, 102, 103]
 
         # 重启插件再刷同一批待外发信令，因持久化去重不会重复刷群
@@ -788,7 +790,7 @@ async def test_relay_to_live_tool_and_outbound_receipt_post_dispatch() -> None:
         plugin2._plugin_config_instance = _make_config(group_ids=[WHITELIST_GROUP_ID], sync_private=True)
         await plugin2.on_load()
         await plugin2.refresh_once()
-        assert len(host.trigger_calls) == 2
+        assert len(host.trigger_calls) == 3
         await plugin2.on_unload()
     finally:
         await plugin.on_unload()

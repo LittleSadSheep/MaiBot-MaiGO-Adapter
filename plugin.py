@@ -101,7 +101,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             self_branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
             allowed_group_ids=allowed,
             allow_private=cfg.relay.allow_private,
-            proactive_post_cooldown_ms=cfg.relay.proactive_post_cooldown_ms,
         )
 
     async def on_load(self) -> None:
@@ -137,7 +136,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             self._relay_settings(cfg),
             state_path=self.ctx.paths.data_dir / "signal_handled.json",
             logger=self.ctx.logger,
-            clock_ms=self._clock_ms,
         )
         self._signal_dispatcher.load()
         self._backfiller = HistoryBackfiller(
