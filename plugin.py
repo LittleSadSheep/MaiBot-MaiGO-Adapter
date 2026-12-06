@@ -17,6 +17,7 @@ from .context_cache import (
     SessionTracker,
     extract_plain_text,
     format_dynamic_block,
+    format_schedule_reply_snippet,
     insert_dynamic_context_item,
     insert_stable_brief_item,
 )
@@ -457,6 +458,13 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             )
             if promise_titles:
                 snippets.append(f"待兑现约定：{promise_titles}")
+        schedule_snippet = format_schedule_reply_snippet(
+            view.upcoming_schedule,
+            window_start=view.schedule_window_start,
+            window_end=view.schedule_window_end,
+        )
+        if schedule_snippet:
+            snippets.append(schedule_snippet)
 
         # 若本轮规划前置命中了高置信度跨端细节（60 秒有效期内），同步透传给回复器避免细节丢漏
         cached_recall = self._last_pre_recall.get(session_id)
@@ -480,8 +488,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
     @Tool(
         "recall_life",
         description=(
-            "深度翻查你在各个地方（历次直播、MC 存档进展、女仆与建房记录、B 站见闻、QQ 群、跨端熟人）的原件细节、观点与待办约定。"
-            "有人问起往期直播细节、游戏里发生过什么、建过什么或有几位同伴时，直接调用本工具并用简洁实体关键词检索（如「女仆」「房子」「水晶装配器」）；"
+            "深度翻查你在各个地方（历次直播、MC 存档进展、女仆与建房记录、B 站见闻、QQ 群、跨端熟人以及远期日程规划）的原件细节、观点与待办约定。"
+            "有人问起往期直播细节、游戏里发生过什么、建过什么、有几位同伴，或更远期的具体活动排期时，直接调用本工具并用简洁实体关键词检索（如「女仆」「房子」「水晶装配器」）；"
             "查全部历史传 days=0。"
         ),
         parameters=[

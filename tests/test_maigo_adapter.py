@@ -949,3 +949,65 @@ async def test_multi_group_empty_target_refuses_blind_fallback_unless_default_co
         assert patch_302["payload"].get("status") == "done"
     finally:
         await plugin.on_unload()
+
+
+async def test_replyer_and_planner_receive_schedule_or_explicit_unscheduled_notice() -> None:
+    """验证排期存在时回复器收到具体排期，窗口内无排期时回复器显式收到“暂未排定”防止乱定档。"""
+    clock = ManualClock(50_000_000)
+    host = FakeHost()
+    stub = _StubMaiGOClient()
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: stub, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config()
+    await plugin.on_load()
+
+    try:
+        await plugin.track_inbound_message(
+            message=_inbound_msg(
+                session_id=WHITELIST_STREAM_ID,
+                user_id="10001",
+                nickname="老熟人甲",
+                text="明晚播不播？",
+                group_id=WHITELIST_GROUP_ID,
+            )
+        )
+        # 1. 有排期时：replyer 拿到具体排期条目，planner 拿到排期口径约束
+        stub.context_by_vis["group"]["schedule_window_start"] = "2026-06-01"
+        stub.context_by_vis["group"]["schedule_window_end"] = "2026-06-07"
+        stub.context_by_vis["group"]["upcoming_schedule"] = [
+            {
+                "item_id": 1,
+                "date_key": "2026-06-02",
+                "date_label": "6月2日（周二）",
+                "time_label": "20:00-22:00",
+                "category": "live",
+                "certainty": "confirmed",
+                "title": "星海建造直播",
+                "notes": "继续搭自动产线",
+                "is_pinned_preview": False,
+            }
+        ]
+        items = [
+            {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+            {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前时刻指令"}]},
+        ]
+        p_res = await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=items, item_schema_version=1)
+        assert "【近期日程与未来安排】" in p_res["modified_kwargs"]["items"][1]["parts"][0]["text"]
+
+        r_res = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="")
+        extra = r_res["modified_kwargs"]["extra_prompt"]
+        assert "6月2日（周二） 20:00-22:00" in extra
+        assert "星海建造直播" in extra
+        assert "不自行定档" in extra
+
+        # 2. 窗口内空排期时：replyer 显式收到“目前暂未排定具体日程或开播时间”
+        stub.context_by_vis["group"]["upcoming_schedule"] = []
+        stub.context_by_vis["group"]["brief_etag"] = "etag-g2"
+        await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=items, item_schema_version=1)
+        r_empty = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="")
+        extra_empty = r_empty["modified_kwargs"]["extra_prompt"]
+        assert "6月1日至6月7日" in extra_empty
+        assert "目前暂未排定具体日程或开播时间" in extra_empty
+        assert "不自行定档" in extra_empty
+    finally:
+        await plugin.on_unload()

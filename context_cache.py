@@ -333,6 +333,9 @@ class CachedVisibilityView:
     open_promises: List[Dict[str, Any]] = None  # type: ignore[assignment]
     fresh_topics: List[Dict[str, Any]] = None  # type: ignore[assignment]
     save_brief: str = ""
+    upcoming_schedule: List[Dict[str, Any]] = None  # type: ignore[assignment]
+    schedule_window_start: str = ""
+    schedule_window_end: str = ""
     updated_at_ms: int = 0
 
     def __post_init__(self) -> None:
@@ -340,6 +343,8 @@ class CachedVisibilityView:
             self.open_promises = []
         if self.fresh_topics is None:
             self.fresh_topics = []
+        if self.upcoming_schedule is None:
+            self.upcoming_schedule = []
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -349,6 +354,9 @@ class CachedVisibilityView:
             "open_promises": list(self.open_promises),
             "fresh_topics": list(self.fresh_topics),
             "save_brief": self.save_brief,
+            "upcoming_schedule": list(self.upcoming_schedule),
+            "schedule_window_start": self.schedule_window_start,
+            "schedule_window_end": self.schedule_window_end,
             "updated_at_ms": self.updated_at_ms,
         }
 
@@ -361,6 +369,9 @@ class CachedVisibilityView:
             open_promises=list(data.get("open_promises") or []),
             fresh_topics=list(data.get("fresh_topics") or []),
             save_brief=str(data.get("save_brief") or ""),
+            upcoming_schedule=list(data.get("upcoming_schedule") or []),
+            schedule_window_start=str(data.get("schedule_window_start") or ""),
+            schedule_window_end=str(data.get("schedule_window_end") or ""),
             updated_at_ms=int(data.get("updated_at_ms") or 0),
         )
 
@@ -404,6 +415,11 @@ class ContextCacheStore:
             open_promises=[dict(item) for item in (payload.get("open_promises") or ()) if isinstance(item, dict)],
             fresh_topics=[dict(item) for item in (payload.get("fresh_topics") or ()) if isinstance(item, dict)],
             save_brief=str(payload.get("save_brief") or ""),
+            upcoming_schedule=[
+                dict(item) for item in (payload.get("upcoming_schedule") or ()) if isinstance(item, dict)
+            ],
+            schedule_window_start=str(payload.get("schedule_window_start") or ""),
+            schedule_window_end=str(payload.get("schedule_window_end") or ""),
             updated_at_ms=self._clock_ms(),
         )
         self._views[visibility] = view
@@ -488,7 +504,8 @@ def insert_stable_brief_item(items: List[Any], text: str, *, item_id: str = "mai
         "请直接调用已在可用工具列表中的 recall_life 工具（查全部历史传 days=0，无需再用 tool_search 搜索它）查证后再答，切勿靠猜；\n"
         "- 你和正在直播/玩 MC 的你是同一个人：当你答应在当前直播/游戏里顺手帮忙办一件事时，"
         "必须在同一轮调用已在可用工具列表中的 relay_to_live 工具（kind='action'）实时同步过去（未开播会自动转为下场待兑现约定），切勿只口头答应不调用；\n"
-        "- 若正在直播期间群里有人聊到有趣点子或建议、你自己觉得挺好玩想顺手在直播里参考试试，可主动调用 relay_to_live（kind='idea'）提炼一句话递过去（权重低于直播间 SC，不会打断当前主线，切勿原样照搬刷屏群聊）。\n"
+        "- 若正在直播期间群里有人聊到有趣点子或建议、你自己觉得挺好玩想顺手在直播里参考试试，可主动调用 relay_to_live（kind='idea'）提炼一句话递过去（权重低于直播间 SC，不会打断当前主线，切勿原样照搬刷屏群聊）；\n"
+        "- 涉及未来开播时间、活动安排与日程计划时，一律以上方【近期日程与未来安排】为准；表中未列出的日期与活动均属尚未定档，被问到时如实说明还没定好，不替自己敲定具体时间或企划（问及更远期的特定活动可先用 recall_life 查证）。\n"
         "</maigo-life-brief>"
     )
     new_items.insert(pos, build_context_item(wrapped, item_id=item_id, stable=True))
@@ -556,4 +573,54 @@ def format_dynamic_block(
         "关于你自己的跨端事实（被问到最近在干嘛、直播近况或对应经历时照此如实衔接，勿另编细节）：\n"
         f"{body}\n"
         "</maigo-context>"
+    )
+
+
+def _short_cn_date(day_key: str) -> str:
+    """将 YYYY-MM-DD 转为 M月D日；格式不符时原样返回。"""
+    parts = (day_key or "").strip().split("-")
+    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        return f"{int(parts[1])}月{int(parts[2])}日"
+    return (day_key or "").strip()
+
+
+def format_schedule_reply_snippet(
+    upcoming_schedule: Sequence[Dict[str, Any]],
+    *,
+    window_start: str = "",
+    window_end: str = "",
+) -> str:
+    """为回复器拼装精简的近期排期事实块，确保回复器有排期依据且空排期时明确知晓“暂未排定”。"""
+    start_s = (window_start or "").strip()
+    end_s = (window_end or "").strip()
+    if not upcoming_schedule and not (start_s and end_s):
+        return ""
+    range_text = f"{_short_cn_date(start_s)}至{_short_cn_date(end_s)}" if (start_s and end_s) else "近期"
+    if not upcoming_schedule:
+        return (
+            f"近期日程（{range_text}）：目前暂未排定具体日程或开播时间；"
+            "未排定的未来时间与活动均属尚未确定，被问及时如实说还没定好，不自行定档。"
+        )
+    cert_map = {"confirmed": "已敲定", "tentative": "暂定"}
+    cat_map = {"live": "直播", "event": "活动", "task": "任务", "rest": "休息"}
+    items_text: List[str] = []
+    for entry in upcoming_schedule[:6]:
+        title = str(entry.get("title") or "").strip()
+        if not title:
+            continue
+        d_label = str(entry.get("date_label") or _short_cn_date(str(entry.get("date_key") or ""))).strip()
+        t_label = str(entry.get("time_label") or "").strip()
+        cert = cert_map.get(str(entry.get("certainty") or ""), "")
+        cat = cat_map.get(str(entry.get("category") or ""), "")
+        tags = "·".join(p for p in (cert, "远期预告" if entry.get("is_pinned_preview") else "", cat) if p)
+        tag_part = f"[{tags}] " if tags else ""
+        notes = str(entry.get("notes") or "").strip()
+        note_part = f"（{notes[:40]}）" if notes else ""
+        when = f"{d_label} {t_label}".strip()
+        items_text.append(f"{when} {tag_part}{title}{note_part}".strip())
+    if not items_text:
+        return ""
+    return (
+        f"近期已定日程（{range_text}及预告；未列出的日期与活动均未定档，被问到时如实说还没定好，不自行定档）："
+        + "；".join(items_text)
     )
