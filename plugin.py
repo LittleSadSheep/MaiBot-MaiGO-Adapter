@@ -66,6 +66,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         self._backfiller: Optional[HistoryBackfiller] = None
         self._speech_buffer: Optional[SpeechWindowBuffer] = None
         self._last_pre_recall: Dict[str, tuple[int, str]] = {}
+        self._pre_recall_dedup: Dict[str, tuple[str, int, str, str]] = {}
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._sse_task: Optional[asyncio.Task[None]] = None
         self._backfill_task: Optional[asyncio.Task[int]] = None
@@ -100,6 +101,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             platform=cfg.scope.platform.strip() or "qq",
             self_branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
             allowed_group_ids=allowed,
+            default_group_id=cfg.relay.default_group_id.strip(),
             allow_private=cfg.relay.allow_private,
         )
 
@@ -366,32 +368,38 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             except MaiGOClientError as exc:
                 self.ctx.logger.warning(f"拉取 MaiGO 实时上下文失败，改用本地持久化缓存: {exc}")
 
-            # 双保险自动预召回：仅对有效提问查强命中跨端细节，记录命中/超时日志方便排查且不阻塞主链
+            # 双保险自动预召回：仅对有效提问查强命中跨端细节；若群内无新入站消息仅规划空转（wait 循环），直接复用上次结果不再重复打 MaiGO
             query_text = self._tracker.last_inbound_query(session_id)
+            query_seq = self._tracker.last_inbound_seq(session_id)
             if self.config.injection.pre_recall_enabled and is_pre_recall_candidate_query(query_text):
-                t0 = time.perf_counter()
-                try:
-                    pre_recalled = (
-                        await self._client.recall_life(
-                            query=query_text[:120],
-                            days=0,
-                            limit=4,
-                            target_visibility=vis,
-                            branch_id=branch_id,
-                            high_confidence_only=True,
-                            timeout_ms=self.config.injection.pre_recall_timeout_ms,
+                cached_pr = self._pre_recall_dedup.get(session_id)
+                if cached_pr is not None and cached_pr[0] == vis and cached_pr[1] == query_seq and cached_pr[2] == query_text:
+                    pre_recalled = cached_pr[3]
+                else:
+                    t0 = time.perf_counter()
+                    try:
+                        pre_recalled = (
+                            await self._client.recall_life(
+                                query=query_text[:120],
+                                days=0,
+                                limit=4,
+                                target_visibility=vis,
+                                branch_id=branch_id,
+                                high_confidence_only=True,
+                                timeout_ms=self.config.injection.pre_recall_timeout_ms,
+                            )
+                        ).strip()
+                        self._pre_recall_dedup[session_id] = (vis, query_seq, query_text, pre_recalled)
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        if pre_recalled:
+                            self.ctx.logger.info(
+                                f"规划前置自动预召回命中（{elapsed_ms}ms，{len(pre_recalled)} 字）: query={query_text[:30]!r}"
+                            )
+                    except MaiGOClientError as exc:
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        self.ctx.logger.warning(
+                            f"规划前置自动预召回跳过（{elapsed_ms}ms / 上限 {self.config.injection.pre_recall_timeout_ms}ms）: {exc}"
                         )
-                    ).strip()
-                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                    if pre_recalled:
-                        self.ctx.logger.info(
-                            f"规划前置自动预召回命中（{elapsed_ms}ms，{len(pre_recalled)} 字）: query={query_text[:30]!r}"
-                        )
-                except MaiGOClientError as exc:
-                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                    self.ctx.logger.warning(
-                        f"规划前置自动预召回跳过（{elapsed_ms}ms / 上限 {self.config.injection.pre_recall_timeout_ms}ms）: {exc}"
-                    )
 
         if pre_recalled:
             self._last_pre_recall[session_id] = (self._clock_ms(), pre_recalled)

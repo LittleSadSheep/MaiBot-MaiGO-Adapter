@@ -24,6 +24,7 @@ class SignalDispatchSettings:
     platform: str = "qq"
     self_branch_id: str = "maibot"
     allowed_group_ids: Tuple[str, ...] = ()
+    default_group_id: str = ""
     allow_private: bool = True
 
 
@@ -171,21 +172,42 @@ class SignalDispatcher:
         checkout_id = str(sig["checkout_id"])
         target_scope = str(sig.get("target_scope") or "").strip()
         allowed = self._settings.allowed_group_ids
-        group_id = self._tracker.resolve_group_by_target(target_scope, allowed_group_ids=allowed)
+        default_gid = self._settings.default_group_id
+        group_id = self._tracker.resolve_group_by_target(
+            target_scope,
+            allowed_group_ids=allowed,
+            default_group_id=default_gid,
+        )
         if not group_id and target_scope and hasattr(self._tracker, "ensure_groups_resolved"):
             await self._tracker.ensure_groups_resolved()
-            group_id = self._tracker.resolve_group_by_target(target_scope, allowed_group_ids=allowed)
+            group_id = self._tracker.resolve_group_by_target(
+                target_scope,
+                allowed_group_ids=allowed,
+                default_group_id=default_gid,
+            )
         if not group_id:
             self._logger.warning(f"直播主动发群信令 #{sig_id} 未匹配到允许的群（target={target_scope!r}），跳过")
             self._remember(sig_id)
-            await self._ack_notified(client, checkout_id, sig_id)
+            await self._ack_notified(
+                client,
+                checkout_id,
+                sig_id,
+                status="expired",
+                reply_note="未匹配到允许的目标群" if target_scope else "未指定目标群且未配置多群默认目标",
+            )
             return False
 
         stream_id = await self._resolve_group_to_stream(group_id)
         if not stream_id:
             self._logger.warning(f"直播主动发群信令 #{sig_id} 解析群 {group_id} 会话失败，跳过")
             self._remember(sig_id)
-            await self._ack_notified(client, checkout_id, sig_id)
+            await self._ack_notified(
+                client,
+                checkout_id,
+                sig_id,
+                status="expired",
+                reply_note="解析目标群会话失败",
+            )
             return False
 
         content = str(sig.get("content") or "").strip()
@@ -210,8 +232,15 @@ class SignalDispatcher:
             reason="maigo_live_post",
             metadata={"source": "maigo", "signal_id": sig_id, "checkout_id": checkout_id, "photo_sent": photo_sent},
         )
-        await self._ack_notified(client, checkout_id, sig_id)
-        return ok or photo_sent
+        delivered = ok or photo_sent
+        await self._ack_notified(
+            client,
+            checkout_id,
+            sig_id,
+            status="done" if delivered else "expired",
+            reply_note="" if delivered else "触发主动发言未被宿主受理",
+        )
+        return delivered
 
     async def _maybe_send_media(
         self,
@@ -297,11 +326,24 @@ class SignalDispatcher:
         self._logger.warning(f"跨端实时主动发言未被宿主受理（stream={stream_id}, reason={reason}）: {res}")
         return False
 
-    async def _ack_notified(self, client: Optional[MaiGOClient], checkout_id: str, signal_id: int) -> None:
+    async def _ack_notified(
+        self,
+        client: Optional[MaiGOClient],
+        checkout_id: str,
+        signal_id: int,
+        *,
+        status: Optional[str] = None,
+        reply_note: str = "",
+    ) -> None:
         if client is None:
             return
+        payload: Dict[str, Any] = {"mark_notified": True}
+        if status:
+            payload["status"] = status
+        if reply_note:
+            payload["reply_note"] = reply_note
         try:
-            await client.patch_signal(checkout_id, signal_id, {"mark_notified": True})
+            await client.patch_signal(checkout_id, signal_id, payload)
         except MaiGOClientError as exc:
             self._logger.warning(f"回写信令 #{signal_id} 外发确认失败（不影响已发消息）: {exc}")
 

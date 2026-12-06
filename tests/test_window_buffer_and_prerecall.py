@@ -137,6 +137,27 @@ async def test_planner_auto_prerecall_routing_note_and_thin_replyer_injection() 
         assert "【顺手想起来的跨端细节】" in dynamic_text
         assert "远古残骸" in dynamic_text
 
+        # 无新入站消息时规划器重复空转（wait 循环）应复用上次预召回结果，不重复请求 MaiGO
+        res_repeat = await plugin.inject_into_planner(
+            session_id=WHITELIST_STREAM_ID, items=items, item_schema_version=1
+        )
+        assert len(client.recall_calls) == 1
+        assert "远古残骸" in res_repeat["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+
+        # 新入站消息到达后才重新触发预召回
+        await plugin.track_inbound_message(
+            message=_inbound_msg(
+                session_id=WHITELIST_STREAM_ID,
+                user_id="10001",
+                nickname="测试群友甲",
+                text="顺便问下昨晚灯塔点亮了吗",
+                group_id=WHITELIST_GROUP_ID,
+                group_name=WHITELIST_GROUP_NAME,
+            )
+        )
+        await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=items, item_schema_version=1)
+        assert len(client.recall_calls) == 2
+
         # 回复前置仅精简注入动态近况、待办约定与本轮预召回，不再重复堆砌整段慢层 stable_brief
         rep = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="保持自然语气")
         rep_prompt = rep["modified_kwargs"]["extra_prompt"]

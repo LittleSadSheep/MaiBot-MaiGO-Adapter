@@ -96,6 +96,8 @@ class SessionTracker:
         self._recent_actors: Dict[str, List[TrackedActor]] = {}
         self._last_inbound_summary: Dict[str, str] = {}
         self._last_inbound_raw: Dict[str, str] = {}
+        self._last_inbound_seq: Dict[str, int] = {}
+        self._inbound_counter = 0
         self.update_settings(
             platform=platform,
             group_ids=group_ids,
@@ -153,10 +155,14 @@ class SessionTracker:
         forgotten = any(kw in text for kw in _FORGET_KEYWORDS)
         now = self._clock_ms()
         if text and not forgotten:
+            self._inbound_counter += 1
             self._last_inbound_summary[session_id] = f"{display_name or '群友'}说「{text[:80]}」"
             self._last_inbound_raw[session_id] = text[:160]
+            self._last_inbound_seq[session_id] = self._inbound_counter
         elif forgotten:
+            self._inbound_counter += 1
             self._last_inbound_raw.pop(session_id, None)
+            self._last_inbound_seq[session_id] = self._inbound_counter
         bucket = self._recent_actors.setdefault(session_id, [])
         bucket = [a for a in bucket if not (a.platform == platform and a.external_id == uid)]
         bucket.insert(
@@ -235,14 +241,20 @@ class SessionTracker:
         target: str,
         *,
         allowed_group_ids: Sequence[str],
+        default_group_id: str = "",
     ) -> Optional[str]:
-        """按群号或脱敏群名在允许集合内定位目标群号；留空时默认取第一个允许群。"""
+        """按群号或脱敏群名在允许集合内定位目标群号；留空时优先取显式默认群，仅单群时才回落唯一群，多群无默认则拒发防发错私密群。"""
         allowed = [g.strip() for g in allowed_group_ids if g.strip()]
         if not allowed:
             return None
         cleaned = (target or "").strip()
         if not cleaned:
-            return allowed[0]
+            explicit_default = (default_group_id or "").strip()
+            if explicit_default and explicit_default in allowed:
+                return explicit_default
+            if len(allowed) == 1:
+                return allowed[0]
+            return None
         if cleaned in allowed:
             return cleaned
         low = cleaned.lower()
@@ -280,6 +292,10 @@ class SessionTracker:
     def last_inbound_query(self, session_id: str) -> str:
         """返回该会话最近一句未遗忘入站纯文本（用于规划前置高置信度跨端预召回）。"""
         return self._last_inbound_raw.get(session_id, "")
+
+    def last_inbound_seq(self, session_id: str) -> int:
+        """返回该会话最近一条入站消息的单调序号，供规划前置预召回在无新消息空转时跳过重复查询。"""
+        return self._last_inbound_seq.get(session_id, 0)
 
     async def ensure_groups_resolved(self) -> None:
         """确保已向宿主查询过白名单群的群名与 stream_id，避免重启后首次按群名发群/晒图漏匹配。"""

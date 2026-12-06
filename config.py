@@ -136,6 +136,10 @@ class RelayConfig(PluginConfigBase):
         default_factory=list,
         description="允许实时向直播递活及接收直播主动冒泡的群号列表；留空时默认跟随 scope.group_ids（全部互通群）",
     )
+    default_group_id: str = Field(
+        default="",
+        description="直播主动发群未指定目标群且存在多个允许群时使用的默认群号；留空且多群时拒绝盲发首群",
+    )
     allow_private: bool = Field(
         default=True,
         description="是否允许私聊答应的事项实时递给直播（服务端会自动脱敏发起人身份，不向公开直播泄露隐私）",

@@ -883,5 +883,69 @@ async def test_relay_idea_cooldown_and_live_photo_separate_send() -> None:
         assert "刚刚顺手往群里发了一张游戏截图" in host.trigger_calls[0]["intent"]
         assert host.trigger_calls[1]["metadata"]["photo_sent"] is True
         assert "已经把游戏现场截图发进群里" in host.trigger_calls[1]["intent"]
+        # from_live 成功投递后需同步回写 status="done" 与 mark_notified=True
+        post_patch = next(c for c in stub.patch_calls if c["signal_id"] == 201)
+        assert post_patch["payload"].get("status") == "done" and post_patch["payload"].get("mark_notified") is True
+    finally:
+        await plugin.on_unload()
+
+
+async def test_multi_group_empty_target_refuses_blind_fallback_unless_default_configured() -> None:
+    """多白名单群下未指定目标群时禁止盲发首群；配置 default_group_id 后才路由到显式默认群并回写状态。"""
+    clock = ManualClock(40_000_000)
+    host = FakeHost()
+    stub = _StubMaiGOClient()
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: stub, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config(
+        group_ids=[WHITELIST_GROUP_ID, NOTIFY_GROUP_ID],
+        sync_private=True,
+    )
+    await plugin.on_load()
+
+    try:
+        stub.context_by_vis["group"]["pending_outbound_signals"] = [
+            {
+                "id": 301,
+                "checkout_id": "chk-multi-1",
+                "direction": "from_live",
+                "kind": "post",
+                "source_branch": "amaidesu",
+                "target_branch": "maibot",
+                "target_scope": "",
+                "content": "没写群别名的测试消息",
+                "status": "pending",
+            }
+        ]
+        await plugin.refresh_once()
+        # 多群未设 default_group_id 时不得误发进首群，且信令标记 expired 避免长期悬挂 pending
+        assert len(host.trigger_calls) == 0
+        patch_301 = next(c for c in stub.patch_calls if c["signal_id"] == 301)
+        assert patch_301["payload"].get("status") == "expired"
+        assert patch_301["payload"].get("mark_notified") is True
+
+        # 显式配置 default_group_id 后，空目标准确路由到指定默认群而非首群
+        cfg2 = _make_config(group_ids=[WHITELIST_GROUP_ID, NOTIFY_GROUP_ID], sync_private=True)
+        cfg2.relay.default_group_id = NOTIFY_GROUP_ID
+        plugin._plugin_config_instance = cfg2
+        await plugin.on_config_update("self", {}, "0.1.0")
+        stub.context_by_vis["group"]["pending_outbound_signals"] = [
+            {
+                "id": 302,
+                "checkout_id": "chk-multi-1",
+                "direction": "from_live",
+                "kind": "post",
+                "source_branch": "amaidesu",
+                "target_branch": "maibot",
+                "target_scope": "",
+                "content": "走显式默认群的测试消息",
+                "status": "pending",
+            }
+        ]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+        assert host.trigger_calls[0]["stream_id"] == NOTIFY_STREAM_ID
+        patch_302 = next(c for c in stub.patch_calls if c["signal_id"] == 302)
+        assert patch_302["payload"].get("status") == "done"
     finally:
         await plugin.on_unload()
