@@ -24,6 +24,7 @@
   "capabilities": [
     "chat.get_stream_by_group_id",
     "maisaka.proactive.trigger",
+    "send.image",
     "config.get"
   ],
   "i18n": {
