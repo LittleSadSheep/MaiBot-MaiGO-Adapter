@@ -124,6 +124,7 @@ class _StubMaiGOClient:
         active_actors: str = "",
         save_id: str = "",
         include_topics: bool = True,
+        context_scope: str = "",
     ) -> Dict[str, Any]:
         if self.fail_network:
             raise plugin_mod.MaiGOClientError("network down")
@@ -135,6 +136,7 @@ class _StubMaiGOClient:
                 "active_actors": active_actors,
                 "save_id": save_id,
                 "include_topics": include_topics,
+                "context_scope": context_scope,
             }
         )
         base = dict(self.context_by_vis[target_visibility])
@@ -159,6 +161,7 @@ class _StubMaiGOClient:
         high_confidence_only: bool = False,
         time_range: str = "",
         source: str = "",
+        context_scope: str = "",
         timeout_ms: int | None = None,
     ) -> str:
         if self.fail_network:
@@ -173,6 +176,7 @@ class _StubMaiGOClient:
                 "high_confidence_only": high_confidence_only,
                 "time_range": time_range,
                 "source": source,
+                "context_scope": context_scope,
                 "timeout_ms": timeout_ms,
             }
         )
@@ -1100,3 +1104,136 @@ async def test_recall_life_supports_relative_time_range_and_source_filter() -> N
         await client.close()
         server.shutdown()
         server.server_close()
+
+
+async def test_multidim_sighting_peer_scope_isolation_and_rumor_guard() -> None:
+    """验证多维见闻渲染：外界资讯附事件日与视角提示、群友近况严守原群隔离、传闻不入公开兜底群。"""
+    host = FakeHost()
+    clock = ManualClock()
+    client = _StubMaiGOClient()
+    client.context_by_vis["group"]["fresh_topics"] = [
+        {
+            "id": 101,
+            "title": "星光乐队香港演唱会定档",
+            "summary": "2027年1月3日在香港举办专场演出",
+            "reaction": "歌单看着挺期待的",
+            "source_branch": "x_ops",
+            "consumed_branches": [],
+            "transition_hint": "",
+            "scope_type": "world",
+            "epistemic": "confirmed",
+            "event_date": "2027-01-03",
+            "event_time_label": "晚间",
+            "origin_scope": "",
+            "source_platform": "x",
+            "perspective_hint": "麦麦刷到/听说过的外界动态，并非麦麦本人的行程",
+        },
+        {
+            "id": 102,
+            "title": "小林明天可能去医院复查",
+            "summary": "群友小林提到2026年12月8日可能去医院复查",
+            "reaction": "",
+            "source_branch": "maibot",
+            "consumed_branches": [],
+            "transition_hint": "",
+            "scope_type": "peer",
+            "epistemic": "tentative",
+            "event_date": "2026-12-08",
+            "event_time_label": "",
+            "origin_scope": f"group:{WHITELIST_STREAM_ID}",
+            "source_platform": "qq",
+            "perspective_hint": "他人近况且尚未确定，仅限原群知晓",
+        },
+        {
+            "id": 103,
+            "title": "某独立游戏传闻下周停更",
+            "summary": "小道消息称某独立游戏可能调整更新计划",
+            "reaction": "",
+            "source_branch": "maibot",
+            "consumed_branches": [],
+            "transition_hint": "",
+            "scope_type": "world",
+            "epistemic": "rumor",
+            "event_date": None,
+            "event_time_label": "",
+            "origin_scope": "",
+            "source_platform": "qq",
+            "perspective_hint": "小道消息/未证实传闻，聊时须带听说口吻",
+        },
+    ]
+    client.context_by_vis["public"]["fresh_topics"] = list(client.context_by_vis["group"]["fresh_topics"])
+
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: client, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config(public_fallback_groups=True)
+    await plugin.on_load()
+
+    try:
+        # 1. 原白名单群：可见外界资讯 + 本群群友近况 + 带未证实提示的传闻
+        await plugin.track_inbound_message(
+            message=_inbound_msg(
+                session_id=WHITELIST_STREAM_ID,
+                user_id="10001",
+                nickname="老熟人甲",
+                text="最近刷到啥新鲜事吗",
+                group_id=WHITELIST_GROUP_ID,
+            )
+        )
+        base_items = [
+            {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+            {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前时刻指令"}]},
+        ]
+        res_a = await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1)
+        dyn_a = "\n".join(p["text"] for it in res_a["modified_kwargs"]["items"] for p in it["parts"])
+        assert "外界资讯 · 已证实 · 事件日 2027-01-03 晚间 · 来自X" in dyn_a
+        assert "小林明天可能去医院复查" in dyn_a
+        assert "仅限原群知晓" in dyn_a
+        assert "传闻·未证实" in dyn_a
+
+        # 2. 另一个白名单群（不同 stream_id/group_id）：能看外界资讯，但绝不泄露 A 群的群友近况
+        other_stream = "stream-group-other-wl"
+        plugin._tracker._group_ids = (WHITELIST_GROUP_ID, "999888")
+        await plugin.track_inbound_message(
+            message=_inbound_msg(
+                session_id=other_stream,
+                user_id="10002",
+                nickname="群友乙",
+                text="大家在聊啥呢",
+                group_id="999888",
+            )
+        )
+        res_b = await plugin.inject_into_planner(session_id=other_stream, items=base_items, item_schema_version=1)
+        dyn_b = "\n".join(p["text"] for it in res_b["modified_kwargs"]["items"] for p in it["parts"])
+        assert "星光乐队香港演唱会定档" in dyn_b
+        assert "小林明天可能去医院复查" not in dyn_b
+
+        # 3. 非白名单公开兜底群：只看公开已证实外界资讯，既不泄露群友近况也不播报小道传闻
+        await plugin.track_inbound_message(
+            message=_inbound_msg(
+                session_id=NON_WHITELIST_STREAM_ID,
+                user_id="10003",
+                nickname="路人丙",
+                text="你好呀",
+                group_id=NON_WHITELIST_GROUP_ID,
+            )
+        )
+        res_pub = await plugin.inject_into_planner(
+            session_id=NON_WHITELIST_STREAM_ID, items=base_items, item_schema_version=1
+        )
+        dyn_pub = "\n".join(p["text"] for it in res_pub["modified_kwargs"]["items"] for p in it["parts"])
+        assert "星光乐队香港演唱会定档" in dyn_pub
+        assert "小林明天可能去医院复查" not in dyn_pub
+        assert "某独立游戏传闻下周停更" not in dyn_pub
+
+        # 4. recall_life 透传 context_scope 与 source="world"
+        r_call = await plugin.handle_recall_life(
+            query="香港演唱会",
+            source="world",
+            group_id=WHITELIST_GROUP_ID,
+            platform="qq",
+        )
+        assert r_call["success"] is True
+        assert client.recall_calls[-1]["source"] == "world"
+        assert client.recall_calls[-1]["context_scope"] == f"qq:group:{WHITELIST_GROUP_ID}"
+    finally:
+        await plugin.on_unload()

@@ -372,6 +372,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             # 双保险自动预召回：仅对有效提问查强命中跨端细节；若群内无新入站消息仅规划空转（wait 循环），直接复用上次结果不再重复打 MaiGO
             query_text = self._tracker.last_inbound_query(session_id)
             query_seq = self._tracker.last_inbound_seq(session_id)
+            primary_scope = self._tracker.primary_context_scope(session_id, vis)
             if self.config.injection.pre_recall_enabled and is_pre_recall_candidate_query(query_text):
                 cached_pr = self._pre_recall_dedup.get(session_id)
                 if cached_pr is not None and cached_pr[0] == vis and cached_pr[1] == query_seq and cached_pr[2] == query_text:
@@ -387,6 +388,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                                 target_visibility=vis,
                                 branch_id=branch_id,
                                 high_confidence_only=True,
+                                context_scope=primary_scope,
                                 timeout_ms=self.config.injection.pre_recall_timeout_ms,
                             )
                         ).strip()
@@ -414,12 +416,15 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 cached.stable_brief,
                 item_id=f"maigo-stable-brief-{vis}",
             )
+        scope_candidates = self._tracker.context_scope_candidates(session_id, vis)
         dynamic_text = format_dynamic_block(
             live_context=cached.live_context,
             actor_cards=actor_cards if self.config.injection.include_actor_cards else (),
             fresh_topics=cached.fresh_topics if self.config.injection.include_topics else (),
             open_promises=cached.open_promises,
             pre_recalled=pre_recalled,
+            current_context_scopes=scope_candidates,
+            target_visibility=vis,
         )
         if dynamic_text:
             new_items = insert_dynamic_context_item(
@@ -488,10 +493,10 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
     @Tool(
         "recall_life",
         description=(
-            "双通路深度翻查你的跨端生活记录与日程时间表（历次直播精确起止时刻、MC 存档进展、同伴与建房记录、B 站见闻、QQ 群、熟人与远期日程规划）："
-            "1) 按日期/时间表翻看：问「昨晚几点播到几点」「昨天干嘛了」「前天」「明天/下周有什么安排」「最近一场直播」时，"
-            "直接给 time_range 传相对时间或绝对日期（如「昨晚」「昨天」「明天」「下周」「最近一场直播」「2026-12-06」），query 可留空，由 MaiGO 换算成绝对时间表返回；"
-            "2) 按主题搜：查具体人/物/事件时给 query 传简洁实体关键词（如「女仆」「房子」「水晶装配器」），可叠加 source 按来源筛选（live/qq/minecraft/bilibili/schedule）或 time_range/days 限定时间，查全部历史传 days=0。"
+            "双通路深度翻查你的跨端生活记录、日程时间表与外界见闻（历次直播精确起止时刻、MC 存档进展、同伴与建房记录、B 站/X/RSS 见闻、QQ 群、熟人与远期日程规划）："
+            "1) 按日期/时间表翻看：问「昨晚几点播到几点」「昨天干嘛了」「前天」「明天/下周/某天有什么安排或外界活动」「最近一场直播」时，"
+            "直接给 time_range 传相对时间或绝对日期（如「昨晚」「昨天」「明天」「下周」「最近一场直播」「2026-12-06」），query 可留空，由 MaiGO 换算成绝对时间表返回（自动分栏区分你的排期与刷到的外界节点）；"
+            "2) 按主题搜：查具体人/物/事件/见闻时给 query 传简洁实体关键词（如「女仆」「演唱会」「水晶装配器」），可叠加 source 按来源筛选（live/qq/minecraft/bilibili/x/rss/world/schedule）或 time_range/days 限定时间，查全部历史传 days=0。"
         ),
         parameters=[
             ToolParameterInfo(
@@ -509,7 +514,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             ToolParameterInfo(
                 name="source",
                 param_type=ToolParamType.STRING,
-                description="可选：按来源平台筛选，如 live（直播间）、qq（QQ群）、minecraft（MC游戏）、bilibili（B站）、schedule（日程规划）",
+                description="可选：按来源平台筛选，如 live（直播间）、qq（QQ群）、minecraft（MC游戏）、bilibili（B站）、x（X）、rss（订阅源）、world（外界见闻）、schedule（日程规划）",
                 required=False,
             ),
             ToolParameterInfo(
@@ -554,16 +559,21 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
 
         group_id = str(kwargs.get("group_id") or "").strip()
         platform = str(kwargs.get("platform") or "").strip()
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "").strip()
         target_vis = "public"
+        context_scope = ""
         if self._tracker is not None:
             if group_id:
                 target_vis = "group" if self._tracker.allows_group(group_id, platform) else "public"
+                context_scope = f"{platform or self.config.scope.platform or 'qq'}:group:{group_id}"
             elif kwargs.get("is_private") is True and self.config.scope.sync_private:
                 target_vis = "private"
-            elif kwargs.get("stream_id"):
-                resolved = await self._tracker.resolve_visibility(str(kwargs["stream_id"]))
+                context_scope = f"private:{stream_id}" if stream_id else ""
+            elif stream_id:
+                resolved = await self._tracker.resolve_visibility(stream_id)
                 if resolved in ("group", "private"):
                     target_vis = resolved
+                context_scope = self._tracker.primary_context_scope(stream_id, target_vis)
 
         branch_id = (self.config.server.branch_id or "maibot").strip().lower()
         t0 = time.perf_counter()
@@ -576,6 +586,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 branch_id=branch_id,
                 time_range=cleaned_time_range,
                 source=cleaned_source,
+                context_scope=context_scope,
             )
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             self.ctx.logger.info(

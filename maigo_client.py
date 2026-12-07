@@ -26,6 +26,7 @@ class MaiGOClient(Protocol):
         active_actors: str = "",
         save_id: str = "",
         include_topics: bool = True,
+        context_scope: str = "",
     ) -> Dict[str, Any]: ...
 
     async def consume_topic(self, topic_id: int, *, branch_id: str) -> Dict[str, Any]: ...
@@ -41,6 +42,7 @@ class MaiGOClient(Protocol):
         high_confidence_only: bool = False,
         time_range: str = "",
         source: str = "",
+        context_scope: str = "",
         timeout_ms: Optional[int] = None,
     ) -> str: ...
 
@@ -97,6 +99,7 @@ class HttpMaiGOClient:
         active_actors: str = "",
         save_id: str = "",
         include_topics: bool = True,
+        context_scope: str = "",
     ) -> Dict[str, Any]:
         """拉取指定可见性档位的慢层与快层双层上下文视图。"""
         if not self._base_url:
@@ -112,6 +115,8 @@ class HttpMaiGOClient:
             params["active_actors"] = active_actors
         if save_id:
             params["save_id"] = save_id
+        if context_scope.strip():
+            params["context_scope"] = context_scope.strip()
         client = self._get_client()
         try:
             resp = await client.get("/api/v1/views/context", params=params)
@@ -145,6 +150,7 @@ class HttpMaiGOClient:
         high_confidence_only: bool = False,
         time_range: str = "",
         source: str = "",
+        context_scope: str = "",
         timeout_ms: Optional[int] = None,
     ) -> str:
         """调用 HTTP 经历检索口，支持按主题混合检索与按相对/绝对时间表翻看及来源筛选。"""
@@ -164,6 +170,8 @@ class HttpMaiGOClient:
             params["source"] = source.strip()
         if branch_id.strip():
             params["branch_id"] = branch_id.strip()
+        if context_scope.strip():
+            params["context_scope"] = context_scope.strip()
         if high_confidence_only:
             params["high_confidence_only"] = "true"
         req_timeout = max(0.1, timeout_ms / 1000.0) if timeout_ms is not None else self._timeout_s

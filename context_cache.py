@@ -229,6 +229,24 @@ class SessionTracker:
         """返回会话对应的已知群号；未知或私聊返回空串。"""
         return self._whitelist_streams.get(session_id) or self._session_groups.get(session_id, "")
 
+    def context_scope_candidates(self, session_id: str, visibility: str = "group") -> Tuple[str, ...]:
+        """构造当前会话对应的作用域候选串（兼容 speech_buffer 的 ``vis:session_id`` 与 ``qq:group:gid``）。"""
+        cands: List[str] = []
+        sid = (session_id or "").strip()
+        vis = (visibility or "group").strip().lower()
+        if sid:
+            cands.append(f"{vis}:{sid}")
+        gid = self.group_id_of(sid) if sid else ""
+        if gid:
+            cands.append(f"{self._platform}:group:{gid}")
+            cands.append(f"group:{gid}")
+        return tuple(dict.fromkeys(c.lower() for c in cands if c))
+
+    def primary_context_scope(self, session_id: str, visibility: str = "group") -> str:
+        """返回上报给 MaiGO 的主会话作用域串（供群友近况按原群严格隔离）。"""
+        cands = self.context_scope_candidates(session_id, visibility)
+        return cands[0] if cands else ""
+
     def last_inbound_actor_name(self, session_id: str) -> str:
         """返回该会话最近一位非遗忘发言人的可读称呼（供实时托付默认填 requester）。"""
         for actor in self._recent_actors.get(session_id, ()):
@@ -500,14 +518,15 @@ def insert_stable_brief_item(items: List[Any], text: str, *, item_id: str = "mai
         f"{text.strip()}\n\n"
         "【记忆检索与播中联动分工】\n"
         "- 本地 query_memory 仅覆盖当前群聊记录，不包含你的直播、MC 存档或 B 站经历；\n"
-        "- 凡涉及往期直播起止时间与细节、游戏存档进展、B 站见闻或上方未展开的历史事项，"
+        "- 凡涉及往期直播起止时间与细节、游戏存档进展、B 站/X 外界见闻或上方未展开的历史事项，"
         "请直接调用已在可用工具列表中的 recall_life 工具（无需再用 tool_search 搜索它）查证后再答，切勿靠猜："
         "问某天/昨晚/昨天/明天/下周/最近一场直播时可直接传相对时间 time_range（如 time_range='昨晚'、'最近一场直播'、'明天'），由 MaiGO 换算成绝对时间表返回；"
-        "查具体话题或实体时传 query 并可配 source（live/qq/minecraft/bilibili/schedule）筛选来源，查全部历史传 days=0；\n"
+        "查具体话题或实体时传 query 并可配 source（live/qq/minecraft/bilibili/x/rss/world/schedule）筛选来源，查全部历史传 days=0；\n"
         "- 你和正在直播/玩 MC 的你是同一个人：当你答应在当前直播/游戏里顺手帮忙办一件事时，"
         "必须在同一轮调用已在可用工具列表中的 relay_to_live 工具（kind='action'）实时同步过去（未开播会自动转为下场待兑现约定），切勿只口头答应不调用；\n"
         "- 若正在直播期间群里有人聊到有趣点子或建议、你自己觉得挺好玩想顺手在直播里参考试试，可主动调用 relay_to_live（kind='idea'）提炼一句话递过去（权重低于直播间 SC，不会打断当前主线，切勿原样照搬刷屏群聊）；\n"
-        "- 涉及未来开播时间、活动安排与日程计划时，一律以上方【近期日程与未来安排】为准；表中未列出的日期与活动均属尚未定档，被问到时如实说明还没定好，不替自己敲定具体时间或企划（问及更远期的特定活动可先用 recall_life 查证）。\n"
+        "- 涉及未来开播时间、活动安排与日程计划时，一律以上方【近期日程与未来安排】为准；表中未列出的日期与活动均属尚未定档，被问到时如实说明还没定好，不替自己敲定具体时间或企划（问及更远期的特定活动可先用 recall_life 查证）；"
+        "刷到或听说的外界活动与群友近况只代表你知道这件事，不代表你自己要参加或已经去过，小道传闻切勿当官宣说。\n"
         "</maigo-life-brief>"
     )
     new_items.insert(pos, build_context_item(wrapped, item_id=item_id, stable=True))
@@ -524,6 +543,48 @@ def insert_dynamic_context_item(items: List[Any], text: str, *, item_id: str = "
     return new_items
 
 
+_SCOPE_LABELS = {
+    "world": "外界资讯",
+    "peer": "群友近况",
+    "self": "本人见闻",
+}
+_EPISTEMIC_LABELS = {
+    "confirmed": "已证实",
+    "tentative": "待定",
+    "rumor": "传闻·未证实",
+}
+_PLATFORM_LABELS = {
+    "bilibili": "B站",
+    "x": "X",
+    "rss": "订阅源",
+    "qq": "QQ群",
+    "live": "直播间",
+    "minecraft": "Minecraft",
+    "daily": "日常浏览",
+    "manual": "手动录入",
+}
+
+
+def _scope_matches_any(origin_scope: str, active_scopes: Sequence[str]) -> bool:
+    """判断群友近况的 origin_scope 是否命中当前会话任一候选作用域，严防跨群泄露。"""
+    orig = (origin_scope or "").strip().lower()
+    if not orig:
+        return True
+    if not active_scopes:
+        return False
+    orig_parts = [p for p in orig.split(":") if p]
+    for cur in active_scopes:
+        clean_cur = (cur or "").strip().lower()
+        if not clean_cur:
+            continue
+        if orig == clean_cur:
+            return True
+        cur_parts = [p for p in clean_cur.split(":") if p]
+        if len(orig_parts) >= 2 and len(cur_parts) >= 2 and orig_parts[-2:] == cur_parts[-2:]:
+            return True
+    return False
+
+
 def format_dynamic_block(
     *,
     live_context: str = "",
@@ -531,8 +592,10 @@ def format_dynamic_block(
     fresh_topics: Sequence[Dict[str, Any]] = (),
     open_promises: Sequence[Dict[str, Any]] = (),
     pre_recalled: str = "",
+    current_context_scopes: Sequence[str] = (),
+    target_visibility: str = "group",
 ) -> str:
-    """将快层动态信息与高置信度预召回细节格式化为防串话、防当众开盒的参考块。"""
+    """将快层动态信息、多维见闻与高置信度预召回细节格式化为防串话、防串视角、防串群的参考块。"""
     sections: List[str] = []
     if live_context.strip():
         sections.append(f"当前动态与刚发生的跨端事件：\n{live_context.strip()}")
@@ -551,12 +614,49 @@ def format_dynamic_block(
         if len(lines) > 1:
             sections.append("\n".join(lines))
     if fresh_topics:
-        tlines = ["近期可顺手聊聊的新鲜见闻："]
-        for topic in fresh_topics[:4]:
+        vis_low = (target_visibility or "group").strip().lower()
+        tlines = [
+            "近期可顺手聊聊的新鲜见闻与听说过的事（注意：外界资讯和群友近况并非你本人的日程或亲身参与，传闻切勿当官宣说）："
+        ]
+        added_topics = 0
+        for topic in fresh_topics:
+            if added_topics >= 5:
+                break
+            scope_type = str(topic.get("scope_type") or "world").strip().lower()
+            epistemic = str(topic.get("epistemic") or "confirmed").strip().lower()
+            origin_scope = str(topic.get("origin_scope") or "").strip()
+            # 群友近况严禁进公开只读兜底群，且必须与当前群作用域匹配，杜绝跨群串话
+            if scope_type == "peer":
+                if vis_low == "public":
+                    continue
+                if origin_scope and not _scope_matches_any(origin_scope, current_context_scopes):
+                    continue
+            # 小道传闻严禁在公开只读兜底群播报
+            if epistemic == "rumor" and vis_low == "public":
+                continue
+
             title = str(topic.get("title") or "").strip()
             summary = str(topic.get("summary") or "").strip()
-            if title:
-                tlines.append(f"- {title}" + (f"（{summary}）" if summary else ""))
+            if not title:
+                continue
+            badge_parts: List[str] = [_SCOPE_LABELS.get(scope_type, "外界资讯")]
+            if scope_type != "self" or epistemic != "confirmed":
+                badge_parts.append(_EPISTEMIC_LABELS.get(epistemic, epistemic))
+            ev_date = str(topic.get("event_date") or "").strip()
+            ev_time = str(topic.get("event_time_label") or "").strip()
+            if ev_date:
+                badge_parts.append(f"事件日 {ev_date}" + (f" {ev_time}" if ev_time else ""))
+            plat = str(topic.get("source_platform") or "").strip().lower()
+            if plat:
+                badge_parts.append(f"来自{_PLATFORM_LABELS.get(plat, plat)}")
+            badge = " · ".join(badge_parts)
+            line = f"- [{badge}] {title}" + (f"（{summary}）" if summary and summary != title else "")
+            hint = str(topic.get("perspective_hint") or "").strip()
+            if epistemic == "rumor" or scope_type == "peer":
+                if hint:
+                    line += f" — {hint}"
+            tlines.append(line)
+            added_topics += 1
         if len(tlines) > 1:
             sections.append("\n".join(tlines))
     if open_promises:
@@ -572,7 +672,7 @@ def format_dynamic_block(
     body = "\n\n".join(sections)
     return (
         "<maigo-context>\n"
-        "关于你自己的跨端事实（被问到最近在干嘛、直播近况或对应经历时照此如实衔接，勿另编细节）：\n"
+        "跨端实时态势、熟人与外界见闻参考（本人经历与排期照实衔接；外界资讯与群友近况按旁观/听说视角自然聊起，勿编造本人参与）：\n"
         f"{body}\n"
         "</maigo-context>"
     )
