@@ -488,21 +488,34 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
     @Tool(
         "recall_life",
         description=(
-            "深度翻查你在各个地方（历次直播、MC 存档进展、女仆与建房记录、B 站见闻、QQ 群、跨端熟人以及远期日程规划）的原件细节、观点与待办约定。"
-            "有人问起往期直播细节、游戏里发生过什么、建过什么、有几位同伴，或更远期的具体活动排期时，直接调用本工具并用简洁实体关键词检索（如「女仆」「房子」「水晶装配器」）；"
-            "查全部历史传 days=0。"
+            "双通路深度翻查你的跨端生活记录与日程时间表（历次直播精确起止时刻、MC 存档进展、同伴与建房记录、B 站见闻、QQ 群、熟人与远期日程规划）："
+            "1) 按日期/时间表翻看：问「昨晚几点播到几点」「昨天干嘛了」「前天」「明天/下周有什么安排」「最近一场直播」时，"
+            "直接给 time_range 传相对时间或绝对日期（如「昨晚」「昨天」「明天」「下周」「最近一场直播」「2026-12-06」），query 可留空，由 MaiGO 换算成绝对时间表返回；"
+            "2) 按主题搜：查具体人/物/事件时给 query 传简洁实体关键词（如「女仆」「房子」「水晶装配器」），可叠加 source 按来源筛选（live/qq/minecraft/bilibili/schedule）或 time_range/days 限定时间，查全部历史传 days=0。"
         ),
         parameters=[
             ToolParameterInfo(
                 name="query",
                 param_type=ToolParamType.STRING,
-                description="简洁的核心实体关键词或主题（例如「女仆」「房子」「水晶装配器」「下界 远古残骸」）",
-                required=True,
+                description="简洁的核心实体关键词或主题（例如「女仆」「房子」「水晶装配器」）；若已填 time_range 按时间表翻看可留空",
+                required=False,
+            ),
+            ToolParameterInfo(
+                name="time_range",
+                param_type=ToolParamType.STRING,
+                description="可选：相对时间或绝对日期（如「昨晚」「昨天」「昨天下午」「前天」「今天」「明天」「下周」「上周」「最近一场直播」「2026-12-06」「2026-12-01..2026-12-06」），由 MaiGO 统一换算为绝对时间窗处理",
+                required=False,
+            ),
+            ToolParameterInfo(
+                name="source",
+                param_type=ToolParamType.STRING,
+                description="可选：按来源平台筛选，如 live（直播间）、qq（QQ群）、minecraft（MC游戏）、bilibili（B站）、schedule（日程规划）",
+                required=False,
             ),
             ToolParameterInfo(
                 name="days",
                 param_type=ToolParamType.INTEGER,
-                description="往前检索几天，默认 0 表示翻查全部历史；查近况可传 7 或 30",
+                description="未填 time_range 时往前检索几天，默认 0 表示翻查全部历史；查近况可传 7 或 30",
                 required=False,
             ),
             ToolParameterInfo(
@@ -515,13 +528,23 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         # 显式声明顶层可见，与 query_memory 并列直接暴露给 Planner，避免走 deferred/tool_search 导致模型无法直接调用
         visibility="visible",
     )
-    async def handle_recall_life(self, query: Any = "", days: Any = 0, limit: Any = 6, **kwargs: Any) -> Dict[str, Any]:
-        """按当前对话会话可见性调用 MaiGO 检索跨端原件书库与历史详情。"""
+    async def handle_recall_life(
+        self,
+        query: Any = "",
+        time_range: Any = "",
+        source: Any = "",
+        days: Any = 0,
+        limit: Any = 6,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """按当前对话会话可见性调用 MaiGO 双通路检索（按主题混合检索 / 按日期时间表翻看）。"""
         if not self.config.plugin.enabled or self._client is None:
             return {"success": False, "error": "MaiGO 跨端同步未启用"}
         cleaned_query = str(query or "").strip()
-        if not cleaned_query:
-            return {"success": False, "error": "请提供想要检索的关键词"}
+        cleaned_time_range = str(time_range or "").strip()
+        cleaned_source = str(source or "").strip()
+        if not cleaned_query and not cleaned_time_range:
+            return {"success": False, "error": "请至少提供想要检索的关键词（query）或时间范围（time_range）"}
         try:
             raw_days = 0 if days is None else int(days)
             days_int = max(0, min(365, raw_days))
@@ -551,10 +574,13 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 limit=limit_int,
                 target_visibility=target_vis,
                 branch_id=branch_id,
+                time_range=cleaned_time_range,
+                source=cleaned_source,
             )
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             self.ctx.logger.info(
-                f"recall_life 工具查询完成（{elapsed_ms}ms，vis={target_vis}，返回 {len(text)} 字）: query={cleaned_query[:40]!r}"
+                f"recall_life 工具查询完成（{elapsed_ms}ms，vis={target_vis}，返回 {len(text)} 字）: "
+                f"query={cleaned_query[:40]!r}, time_range={cleaned_time_range[:24]!r}, source={cleaned_source[:20]!r}"
             )
             return {"success": True, "content": text}
         except MaiGOClientError as exc:

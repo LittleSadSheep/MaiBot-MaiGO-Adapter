@@ -151,12 +151,14 @@ class _StubMaiGOClient:
     async def recall_life(
         self,
         *,
-        query: str,
+        query: str = "",
         days: int = 30,
         limit: int = 5,
         target_visibility: str = "public",
         branch_id: str = "",
         high_confidence_only: bool = False,
+        time_range: str = "",
+        source: str = "",
         timeout_ms: int | None = None,
     ) -> str:
         if self.fail_network:
@@ -169,6 +171,8 @@ class _StubMaiGOClient:
                 "target_visibility": target_visibility,
                 "branch_id": branch_id,
                 "high_confidence_only": high_confidence_only,
+                "time_range": time_range,
+                "source": source,
                 "timeout_ms": timeout_ms,
             }
         )
@@ -1011,3 +1015,88 @@ async def test_replyer_and_planner_receive_schedule_or_explicit_unscheduled_noti
         assert "不自行定档" in extra_empty
     finally:
         await plugin.on_unload()
+
+
+async def test_recall_life_supports_relative_time_range_and_source_filter() -> None:
+    """验证 recall_life 工具支持纯相对时间表翻看、主题+平台组合筛选，并通过 HTTP 正确透传参数。"""
+    clock = ManualClock(60_000_000)
+    host = FakeHost()
+    stub = _StubMaiGOClient()
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: stub, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config()
+    await plugin.on_load()
+
+    try:
+        # 1. 仅传相对时间 time_range（query 留空）：可按时间表翻看昨晚/明天
+        r_timetable = await plugin.handle_recall_life(
+            time_range="昨晚",
+            group_id=WHITELIST_GROUP_ID,
+            platform="qq",
+        )
+        assert r_timetable["success"] is True
+        assert stub.recall_calls[-1]["query"] == ""
+        assert stub.recall_calls[-1]["time_range"] == "昨晚"
+        assert stub.recall_calls[-1]["source"] == ""
+        assert stub.recall_calls[-1]["target_visibility"] == "group"
+
+        # 2. 主题 + 相对时间 + 平台筛选
+        r_combo = await plugin.handle_recall_life(
+            query="星砂",
+            time_range="昨天",
+            source="minecraft",
+            group_id=WHITELIST_GROUP_ID,
+            platform="qq",
+        )
+        assert r_combo["success"] is True
+        assert stub.recall_calls[-1]["query"] == "星砂"
+        assert stub.recall_calls[-1]["time_range"] == "昨天"
+        assert stub.recall_calls[-1]["source"] == "minecraft"
+
+        # 3. query 与 time_range 均为空时给出明确提示
+        r_empty = await plugin.handle_recall_life(group_id=WHITELIST_GROUP_ID, platform="qq")
+        assert r_empty["success"] is False
+        assert "time_range" in r_empty["error"]
+    finally:
+        await plugin.on_unload()
+
+    # 4. 真实 HTTP 客户端参数透传验证
+    seen_queries: List[Dict[str, List[str]]] = []
+
+    class _RecallHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            seen_queries.append(parse_qs(parsed.query))
+            body = json.dumps({"ok": True, "text": "【时间表 · 昨晚】OK"}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RecallHandler)
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    client = plugin_mod.HttpMaiGOClient(base_url=f"http://127.0.0.1:{server.server_port}", token="tok")
+    try:
+        txt = await client.recall_life(
+            query="",
+            days=0,
+            limit=4,
+            target_visibility="group",
+            branch_id="maibot",
+            time_range="昨晚",
+            source="live",
+        )
+        assert "时间表" in txt
+        assert len(seen_queries) == 1
+        assert seen_queries[0].get("time_range") == ["昨晚"]
+        assert seen_queries[0].get("source") == ["live"]
+        assert "query" not in seen_queries[0]
+    finally:
+        await client.close()
+        server.shutdown()
+        server.server_close()

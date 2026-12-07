@@ -33,12 +33,14 @@ class MaiGOClient(Protocol):
     async def recall_life(
         self,
         *,
-        query: str,
+        query: str = "",
         days: int = 30,
         limit: int = 5,
         target_visibility: str = "public",
         branch_id: str = "",
         high_confidence_only: bool = False,
+        time_range: str = "",
+        source: str = "",
         timeout_ms: Optional[int] = None,
     ) -> str: ...
 
@@ -135,24 +137,31 @@ class HttpMaiGOClient:
     async def recall_life(
         self,
         *,
-        query: str,
+        query: str = "",
         days: int = 30,
         limit: int = 5,
         target_visibility: str = "public",
         branch_id: str = "",
         high_confidence_only: bool = False,
+        time_range: str = "",
+        source: str = "",
         timeout_ms: Optional[int] = None,
     ) -> str:
-        """调用 HTTP 经历检索口，按目标可见性返回与关键字相关的跨端原件、关系与立场。"""
+        """调用 HTTP 经历检索口，支持按主题混合检索与按相对/绝对时间表翻看及来源筛选。"""
         if not self._base_url:
             raise MaiGOClientError("MaiGO 服务端地址未配置")
         client = self._get_client()
         params: Dict[str, Any] = {
-            "query": query,
             "days": int(days),
             "limit": int(limit),
             "target_visibility": target_visibility,
         }
+        if query.strip():
+            params["query"] = query.strip()
+        if time_range.strip():
+            params["time_range"] = time_range.strip()
+        if source.strip():
+            params["source"] = source.strip()
         if branch_id.strip():
             params["branch_id"] = branch_id.strip()
         if high_confidence_only:
