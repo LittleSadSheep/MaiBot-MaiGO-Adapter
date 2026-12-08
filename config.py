@@ -256,14 +256,42 @@ class ProactiveShareConfig(PluginConfigBase):
 
 
 class ResearchConfig(PluginConfigBase):
-    """群聊遇到未知新梗或新概念时静默委托后台查证的配置。"""
+    """群聊遇到未知实事、典故或热梗时现场联网核实并委托后台归档的配置。"""
 
     __ui_label__ = "后台静默查梗"
 
-    enabled: bool = Field(default=True, description="是否允许麦麦调用 lookup_unknown_topic 静默记给后台去查新梗或新知识")
+    enabled: bool = Field(default=True, description="是否允许麦麦调用 lookup_unknown_topic 核实并归档陌生实事或热梗")
     target_branch: str = Field(default="hermes_research", description="接收静默查证留言的 MaiGO 后台分身分支标识")
-    cooldown_ms: int = Field(default=120_000, ge=0, description="两次静默查证派单之间的最小冷却间隔（毫秒）")
+    cooldown_ms: int = Field(default=120_000, ge=0, description="两次后台留言派单之间的最小冷却间隔（毫秒）")
     dedup_window_ms: int = Field(default=21_600_000, ge=0, description="同一查询词在此窗口内不重复派单（毫秒，默认 6 小时）")
+    live_search_enabled: bool = Field(
+        default=True,
+        description="调用 lookup_unknown_topic 时是否先通过同机 Hermes 搜索后端现场联网核实，再由后台沉淀见闻",
+    )
+    hermes_bin: str = Field(
+        default="",
+        description="显式指定 hermes 可执行文件路径；留空自动探测 PATH 与 /root/.local/bin/hermes",
+    )
+    subscriptions_config_path: str = Field(
+        default="/root/.hermes/workspace/subscriptions.toml",
+        description="proxy_url 留空时自动复用的 Hermes 订阅配置文件路径",
+    )
+    proxy_url: str = Field(
+        default="",
+        description="现场联网搜索使用的 HTTP(S) 代理地址；留空自动从 subscriptions.toml 读取",
+    )
+    live_search_timeout_ms: int = Field(
+        default=12_000,
+        ge=2_000,
+        le=25_000,
+        description="单次现场联网搜索超时上限（毫秒，须低于宿主 30 秒插件 RPC 上限）",
+    )
+    live_search_cooldown_ms: int = Field(
+        default=8_000,
+        ge=0,
+        le=120_000,
+        description="两次现场联网搜索之间的短冷却间隔（毫秒）",
+    )
 
 
 class EmbodiedConfig(PluginConfigBase):

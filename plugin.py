@@ -29,6 +29,7 @@ from .embodied_attention import (
     GroupPublicTopicDetector,
 )
 from .go_live import GoLiveAnnouncer, GoLiveSettings
+from .hermes_search import HermesRunnerFn, HermesWebSearcher
 from .maigo_client import HttpMaiGOClient, MaiGOClient, MaiGOClientError
 from .proactive_board import ProactiveBoardDispatcher, ProactiveShareSettings
 from .signal_dispatcher import SignalDispatcher, SignalDispatchSettings
@@ -64,6 +65,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         rand_int: Optional[Callable[[int, int], int]] = None,
         async_sleep: Optional[Callable[[float], Awaitable[None]]] = None,
         bili_runner: Optional[Callable[[Sequence[str], float], Awaitable[tuple[int, str, str]]]] = None,
+        hermes_runner: Optional[HermesRunnerFn] = None,
         bot_nickname: Optional[str] = None,
         start_background: bool = True,
     ) -> None:
@@ -73,6 +75,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         self._rand_int = rand_int
         self._async_sleep = async_sleep
         self._bili_runner = bili_runner
+        self._hermes_runner = hermes_runner
         self._bot_nickname = (bot_nickname or "").strip()
         self._nickname_probed = bool(self._bot_nickname)
         self._start_background = start_background
@@ -85,6 +88,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         self._embodied: Optional[EmbodiedAttentionCoordinator] = None
         self._topic_detector: Optional[GroupPublicTopicDetector] = None
         self._bili_searcher: Optional[BiliVideoSearcher] = None
+        self._hermes_searcher: Optional[HermesWebSearcher] = None
         self._backfiller: Optional[HistoryBackfiller] = None
         self._speech_buffer: Optional[SpeechWindowBuffer] = None
         self._last_pre_recall: Dict[str, tuple[int, str]] = {}
@@ -205,6 +209,20 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             bili_kwargs["runner"] = self._bili_runner
         self._bili_searcher = BiliVideoSearcher(**bili_kwargs)
 
+        hermes_kwargs: Dict[str, Any] = {
+            "enabled": bool(cfg.research.live_search_enabled),
+            "hermes_bin": cfg.research.hermes_bin,
+            "subscriptions_config_path": cfg.research.subscriptions_config_path,
+            "proxy_url": cfg.research.proxy_url,
+            "timeout_ms": int(cfg.research.live_search_timeout_ms),
+            "cooldown_ms": int(cfg.research.live_search_cooldown_ms),
+            "clock_ms": self._clock_ms,
+            "logger": self.ctx.logger,
+        }
+        if self._hermes_runner is not None:
+            hermes_kwargs["runner"] = self._hermes_runner
+        self._hermes_searcher = HermesWebSearcher(**hermes_kwargs)
+
         self._go_live = GoLiveAnnouncer(
             self.ctx,
             self._go_live_settings(cfg),
@@ -310,6 +328,15 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 enabled=bool(cfg.embodied.bili_search_enabled),
                 bili_bin=cfg.embodied.bili_bin,
                 cooldown_ms=int(cfg.embodied.bili_search_cooldown_ms),
+            )
+        if self._hermes_searcher is not None:
+            self._hermes_searcher.update_settings(
+                enabled=bool(cfg.research.live_search_enabled),
+                hermes_bin=cfg.research.hermes_bin,
+                subscriptions_config_path=cfg.research.subscriptions_config_path,
+                proxy_url=cfg.research.proxy_url,
+                timeout_ms=int(cfg.research.live_search_timeout_ms),
+                cooldown_ms=int(cfg.research.live_search_cooldown_ms),
             )
         if self._signal_dispatcher is not None:
             self._signal_dispatcher.update_settings(self._relay_settings(cfg))
@@ -999,21 +1026,21 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
     @Tool(
         "lookup_unknown_topic",
         description=(
-            "当你在群聊中多次看到不认识的新热梗、奇怪固定句式或让你好奇的新技术/新事物时，"
-            "悄悄把查询线索交给后台研究分身去查出处与用法（查完会静默沉淀进 MaiGO 见闻库，下次聊起就能自然接上）。"
-            "调用后请照常继续当前聊天，不要打断话题，也不要向群友宣称你在后台查资料。"
+            "当你在群聊中遇到上方记忆与确定知识里没有具体背景的近期实事、离谱新闻、业内事故、特定典故、"
+            "陌生热梗或固定句式时（哪怕对方只提了一句，或是在补充/纠正某个梗的真实出处），"
+            "立即通过同机 Hermes 现场联网返回事实摘要，并同步交由后台静默深度归档进 MaiGO 见闻库。"
         ),
         parameters=[
             ToolParameterInfo(
                 name="query",
                 param_type=ToolParamType.STRING,
-                description="想弄明白的梗、固定句式或新概念（简短明确，如“司凤音乐是什么梗”或“MFlashKV”）",
+                description="需要核实来龙去脉的近期实事、业内事故、特定典故、技术概念或热梗关键词（简短明确）",
                 required=True,
             ),
             ToolParameterInfo(
                 name="context_hint",
                 param_type=ToolParamType.STRING,
-                description="简短语境提示（例如“群里好几个人在刷这个句式”），切勿填入任何数字账号或私聊隐私",
+                description="简短语境提示（例如群友在聊的具体背景），切勿填入任何数字账号或私聊隐私",
                 required=False,
             ),
         ],
@@ -1025,66 +1052,126 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         context_hint: Any = "",
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """将群聊里遇到的未知新梗或求知线索以留言形式静默派给后台研究分身。"""
+        """先由 Hermes 现场联网返回事实摘要，同时将线索静默派给后台研究分身深度归档。"""
         del kwargs
         if not self.config.plugin.enabled or not self.config.research.enabled or self._client is None:
             return {"success": False, "error": "后台静默查梗未启用"}
         clean_query = " ".join(str(query or "").split()).strip()[:80]
         if len(clean_query) < 2:
-            return {"success": False, "error": "请给出至少 2 个字的查询词或梗句式"}
+            return {"success": False, "error": "请给出至少 2 个字的查询词、实事线索或梗句式"}
         clean_hint = " ".join(str(context_hint or "").split()).strip()[:120]
 
+        # 1. 优先由同机 Hermes 搜索后端现场核实，保证当轮直接拿到实事依据（不盲猜硬接）
+        live_res: Dict[str, Any] = {"available": False, "found": False, "items": [], "content": ""}
+        if self.config.research.live_search_enabled and self._hermes_searcher is not None:
+            live_res = await self._hermes_searcher.search(clean_query)
+
+        # 2. 按原有去重与冷却策略异步委托后台 Hermes 分身深度整理沉淀进 MaiGO 见闻库
         now_ms = int(self._clock_ms())
         dedup_key = clean_query.lower()
         dedup_win = max(0, int(self.config.research.dedup_window_ms))
         last_same = self._recent_research_queries.get(dedup_key)
-        if last_same is not None and dedup_win > 0 and now_ms - last_same < dedup_win:
+        is_deduplicated = bool(last_same is not None and dedup_win > 0 and now_ms - last_same < dedup_win)
+
+        cd_ms = max(0, int(self.config.research.cooldown_ms))
+        is_throttled = bool(not is_deduplicated and cd_ms > 0 and now_ms - self._last_research_ms < cd_ms)
+
+        board_msg_id: Any = None
+        board_ok = False
+        board_error = ""
+        if not is_deduplicated and not is_throttled:
+            target_branch = (self.config.research.target_branch or "hermes_research").strip().lower()
+            branch_id = (self.config.server.branch_id or "maibot").strip().lower()
+            digest = hashlib.sha1(dedup_key.encode("utf-8")).hexdigest()[:10]
+            bucket = now_ms // max(dedup_win, 60_000)
+            payload = {
+                "idempotency_key": f"research:{digest}:{bucket}",
+                "branch_id": branch_id,
+                "to": [target_branch],
+                "kind": "browsed",
+                "visibility": "group",
+                "summary": f"后台查证：{clean_query}",
+                "reaction": clean_hint or "群聊里提到此前没摸透真实背景的事件或新梗，查清事实来龙去脉与雷点写进见闻库即可。",
+            }
+            try:
+                res = await self._client.post_board(payload)
+                self._last_research_ms = now_ms
+                self._recent_research_queries[dedup_key] = now_ms
+                if dedup_win > 0 and len(self._recent_research_queries) > 64:
+                    self._recent_research_queries = {
+                        k: ts for k, ts in self._recent_research_queries.items() if now_ms - ts < dedup_win
+                    }
+                msg_obj = res.get("message") if isinstance(res.get("message"), dict) else {}
+                board_msg_id = msg_obj.get("id") or res.get("message_id")
+                board_ok = True
+                self.ctx.logger.info(
+                    f"lookup_unknown_topic 已静默派单给 {target_branch}（board_msg=#{board_msg_id}, query={clean_query!r}）"
+                )
+            except MaiGOClientError as exc:
+                board_error = str(exc)
+                self.ctx.logger.warning(f"静默查梗派单到 MaiGO 失败: {exc}")
+
+        if live_res.get("found"):
+            content = str(live_res.get("content") or "")
+            if board_ok:
+                content += "\n（同时已交后台静默沉淀进跨端见闻。）"
+            out: Dict[str, Any] = {
+                "success": True,
+                "live_searched": True,
+                "results": list(live_res.get("items") or []),
+                "content": content,
+            }
+            if board_msg_id is not None:
+                out["board_message_id"] = board_msg_id
+            if is_deduplicated:
+                out["deduplicated"] = True
+            if is_throttled:
+                out["throttled"] = True
+            return out
+
+        if live_res.get("available") and not live_res.get("throttled"):
+            if not is_deduplicated and not is_throttled and not board_ok:
+                return {"success": False, "live_searched": False, "error": f"现场未查到确切报道且后台暂不可用（{board_error}）"}
+            archive_note = (
+                "（该线索近期已记过后台）"
+                if is_deduplicated
+                else ("（后台派单冷却中）" if is_throttled else "（已同步交后台再深挖一轮）")
+            )
+            out_miss: Dict[str, Any] = {
+                "success": True,
+                "live_searched": False,
+                "found": False,
+                "results": [],
+                "content": (
+                    f"刚才通过 Hermes 现场检索「{clean_query}」暂时没搜到确切报道{archive_note}。"
+                    "请如实表示自己没刷到具体背景或顺口问问对方是怎么回事，切勿凭字面硬猜敷衍。"
+                ),
+            }
+            if board_msg_id is not None:
+                out_miss["board_message_id"] = board_msg_id
+            if is_deduplicated:
+                out_miss["deduplicated"] = True
+            if is_throttled:
+                out_miss["throttled"] = True
+            return out_miss
+
+        if is_deduplicated:
             return {
                 "success": True,
                 "deduplicated": True,
                 "content": "这个词不久前已经悄悄记给后台查过啦，先照常聊就行，不用重复派单。",
             }
-
-        cd_ms = max(0, int(self.config.research.cooldown_ms))
-        if cd_ms > 0 and now_ms - self._last_research_ms < cd_ms:
+        if is_throttled:
             return {
                 "success": True,
                 "throttled": True,
                 "content": "刚记过一条待查线索，稍后再记新的，现在先照常聊天即可。",
             }
-
-        target_branch = (self.config.research.target_branch or "hermes_research").strip().lower()
-        branch_id = (self.config.server.branch_id or "maibot").strip().lower()
-        digest = hashlib.sha1(dedup_key.encode("utf-8")).hexdigest()[:10]
-        bucket = now_ms // max(dedup_win, 60_000)
-        payload = {
-            "idempotency_key": f"research:{digest}:{bucket}",
-            "branch_id": branch_id,
-            "to": [target_branch],
-            "kind": "browsed",
-            "visibility": "group",
-            "summary": f"后台查证：{clean_query}",
-            "reaction": clean_hint or "群聊里遇到不太熟的新梗或新概念，回头查清出处、句式模板与雷点写进见闻库即可。",
-        }
-        try:
-            res = await self._client.post_board(payload)
-        except MaiGOClientError as exc:
-            self.ctx.logger.warning(f"静默查梗派单到 MaiGO 失败: {exc}")
-            return {"success": False, "error": f"后台暂不可用，照常聊天即可（{exc}）"}
-
-        self._last_research_ms = now_ms
-        self._recent_research_queries[dedup_key] = now_ms
-        # 清理过期去重键，避免字典长期增长
-        if dedup_win > 0 and len(self._recent_research_queries) > 64:
-            self._recent_research_queries = {
-                k: ts for k, ts in self._recent_research_queries.items() if now_ms - ts < dedup_win
-            }
-        msg_obj = res.get("message") if isinstance(res.get("message"), dict) else {}
-        msg_id = msg_obj.get("id") or res.get("message_id")
-        self.ctx.logger.info(f"lookup_unknown_topic 已静默派单给 {target_branch}（board_msg=#{msg_id}, query={clean_query!r}）")
+        if not board_ok:
+            return {"success": False, "error": f"后台暂不可用，照常聊天即可（{board_error}）"}
         return {
             "success": True,
-            "board_message_id": msg_id,
+            "board_message_id": board_msg_id,
             "content": "已悄悄记到后台待查清单，查完会沉淀进跨端见闻。请继续自然聊天，不要提在查资料。",
         }
 

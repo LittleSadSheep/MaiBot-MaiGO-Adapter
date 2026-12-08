@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import Any, Dict, List, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from tests.fake_host import (
     WHITELIST_GROUP_ID,
@@ -26,6 +28,9 @@ def _make_embodied_plugin(
     *,
     sleeps: List[float],
     bili_runner: Any = None,
+    hermes_runner: Any = None,
+    hermes_bin: str = "",
+    subscriptions_config_path: str = "",
 ) -> Any:
     async def fake_sleep(sec: float) -> None:
         sleeps.append(sec)
@@ -36,6 +41,7 @@ def _make_embodied_plugin(
         rand_int=lambda lo, _hi: lo,
         async_sleep=fake_sleep,
         bili_runner=bili_runner,
+        hermes_runner=hermes_runner,
         bot_nickname="麦麦",
         start_background=False,
     )
@@ -47,6 +53,9 @@ def _make_embodied_plugin(
     cfg.embodied.enabled = True
     cfg.embodied.bili_bin = "bili"
     cfg.embodied.bili_search_cooldown_ms = 10_000
+    cfg.research.hermes_bin = hermes_bin
+    if subscriptions_config_path:
+        cfg.research.subscriptions_config_path = subscriptions_config_path
     plugin._ctx = host.make_context()
     plugin._plugin_config_instance = cfg
     return plugin
@@ -297,3 +306,153 @@ async def test_bili_video_searcher_returns_hot_comments_redacts_ids_and_aborts_o
         assert len(calls) == 3
     finally:
         await plugin.on_unload()
+
+
+async def test_lookup_unknown_topic_live_hermes_search_and_cache_hit(tmp_path: Path) -> None:
+    """验证 lookup_unknown_topic 现场走 Hermes 返回实事依据、透传代理并同时缓存和后台派单。"""
+    host = FakeHost()
+    client = _BoardStubClient()
+    clock = ManualClock(1_953_000_000_000)
+    sub_toml = tmp_path / "subscriptions.toml"
+    sub_toml.write_text('proxy_url = "http://127.0.0.1:18080"\n', encoding="utf-8")
+
+    probe_calls = 0
+    search_calls: List[Tuple[List[str], Optional[Dict[str, str]]]] = []
+
+    async def fake_hermes_runner(
+        argv: Sequence[str],
+        timeout_s: float,
+        env: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, str, str]:
+        nonlocal probe_calls
+        del timeout_s
+        args = list(argv)
+        if args[1:2] == ["--print-runtime-command"]:
+            probe_calls += 1
+            runtime = [
+                "/opt/hermes/bin/python3",
+                "-I",
+                "-c",
+                "import sys; sys.path.insert(0, '/opt/hermes/hermes-agent')",
+            ]
+            return 0, json.dumps(runtime), ""
+        search_calls.append((args, env))
+        payload = {
+            "success": True,
+            "data": {
+                "web": [
+                    {
+                        "title": "虚构机构 AlphaCert 私钥熵不足事件",
+                        "description": "研究披露测试证书私钥值为 4 引发信任吊销，QQ群87654321 热议三生万物不生四",
+                        "url": "https://example.com/security/20261208/alphacert-key-4",
+                    }
+                ]
+            },
+        }
+        return 0, "__HERMES_WEB_RES__" + json.dumps(payload, ensure_ascii=False), ""
+
+    plugin = _make_embodied_plugin(
+        host,
+        client,
+        clock,
+        sleeps=[],
+        hermes_runner=fake_hermes_runner,
+        hermes_bin="hermes",
+        subscriptions_config_path=str(sub_toml),
+    )
+    await plugin.on_load()
+
+    try:
+        # 1. 首次提问某近期离谱实事 -> 现场通过 Hermes 返回报道摘要并派单后台归档
+        res1 = await plugin.handle_lookup_unknown_topic(
+            query="虚构机构私钥是4事件",
+            context_hint="群友提到三生万物不生四背后的安全事故",
+        )
+        assert res1["success"] is True
+        assert res1["live_searched"] is True
+        assert probe_calls == 1
+        assert len(search_calls) == 1
+        cmd_args, cmd_env = search_calls[0]
+        assert cmd_args[0] == "/opt/hermes/bin/python3"
+        assert cmd_args[4] == "/opt/hermes/hermes-agent"
+        assert cmd_args[5] == "虚构机构私钥是4事件"
+        assert cmd_env is not None
+        assert cmd_env["HTTP_PROXY"] == "http://127.0.0.1:18080"
+        assert "192.168.1.203" in cmd_env["NO_PROXY"]
+        assert "AlphaCert" in res1["content"]
+        assert "https://example.com/security/20261208/alphacert-key-4" in res1["content"]
+        assert "87654321" not in res1["content"]
+        assert len(client.posted_boards) == 1
+        assert client.posted_boards[0]["to"] == ["hermes_research"]
+
+        # 2. 短时间再次查同一词 -> 留言板命中去重，但仍从内存缓存即时拿回实事摘要（不再重复起进程）
+        res2 = await plugin.handle_lookup_unknown_topic(query="虚构机构私钥是4事件")
+        assert res2["success"] is True
+        assert res2["live_searched"] is True
+        assert res2.get("deduplicated") is True
+        assert "AlphaCert" in res2["content"]
+        assert probe_calls == 1
+        assert len(search_calls) == 1
+        assert len(client.posted_boards) == 1
+    finally:
+        await plugin.on_unload()
+
+
+async def test_lookup_unknown_topic_hermes_timeout_and_missing_bin_degrade_gracefully() -> None:
+    """验证 Hermes 检索超时或未安装时优雅降级回纯异步留言板派单，不抛异常。"""
+    host = FakeHost()
+    client = _BoardStubClient()
+    clock = ManualClock(1_954_000_000_000)
+
+    async def timeout_runner(
+        argv: Sequence[str],
+        timeout_s: float,
+        env: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, str, str]:
+        del timeout_s, env
+        if argv[1:2] == ["--print-runtime-command"]:
+            return 0, json.dumps(["/opt/hermes/bin/python3"]), ""
+        raise asyncio.TimeoutError("simulated search timeout")
+
+    plugin_timeout = _make_embodied_plugin(
+        host,
+        client,
+        clock,
+        sleeps=[],
+        hermes_runner=timeout_runner,
+        hermes_bin="hermes",
+    )
+    await plugin_timeout.on_load()
+    try:
+        res_to = await plugin_timeout.handle_lookup_unknown_topic(query="超时降级实事线索")
+        assert res_to["success"] is True
+        assert "live_searched" not in res_to
+        assert len(client.posted_boards) == 1
+    finally:
+        await plugin_timeout.on_unload()
+
+    # 未安装 hermes（hermes_bin 为空且系统无可执行文件时，传入不存在路径模拟缺失）
+    async def missing_runner(
+        argv: Sequence[str],
+        timeout_s: float,
+        env: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, str, str]:
+        del argv, timeout_s, env
+        raise FileNotFoundError("no such binary")
+
+    plugin_missing = _make_embodied_plugin(
+        host,
+        client,
+        clock,
+        sleeps=[],
+        hermes_runner=missing_runner,
+        hermes_bin="nonexistent-hermes",
+    )
+    await plugin_missing.on_load()
+    try:
+        res_miss = await plugin_missing.handle_lookup_unknown_topic(query="缺二进制降级线索")
+        assert res_miss["success"] is True
+        assert "board_message_id" in res_miss
+        assert len(client.posted_boards) == 2
+    finally:
+        await plugin_missing.on_unload()
