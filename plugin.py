@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 import uuid
@@ -27,6 +28,7 @@ from .embodied_attention import (
     EmbodiedAttentionCoordinator,
     EmbodiedSettings,
     GroupPublicTopicDetector,
+    sanitize_public_text,
 )
 from .go_live import GoLiveAnnouncer, GoLiveSettings
 from .hermes_search import HermesRunnerFn, HermesWebSearcher
@@ -37,6 +39,8 @@ from .speech_buffer import SpeechWindowBuffer, is_pre_recall_candidate_query
 
 _CONTEXT_ITEM_SCHEMA_VERSION = 1
 _PRE_RECALL_CACHE_TTL_MS = 60_000
+_RECALL_META_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
+_RECALL_MISS_MARKERS = ("未检索到", "没有找到", "暂无", "未查到", "未命中")
 
 
 def _default_now_ms() -> int:
@@ -541,6 +545,152 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         )
         if ready_events:
             self._spawn_background(self._send_events_safe(ready_events), name="maigo_adapter.report_send")
+        return {"action": "continue"}
+
+    @staticmethod
+    def _extract_jargon_reference_snippet(recalled_text: str, *, term: str) -> str:
+        """从 MaiGO 召回文本中提取严格字面命中词条的首条外界背景精简片段。"""
+        clean_term = term.strip().lower()
+        if not recalled_text or not clean_term:
+            return ""
+        head = recalled_text.strip()[:40]
+        if any(marker in head for marker in _RECALL_MISS_MARKERS):
+            return ""
+        if clean_term not in recalled_text.lower():
+            return ""
+        lines = [ln.strip() for ln in recalled_text.splitlines() if ln.strip()]
+        picked = ""
+        for ln in lines:
+            if clean_term in ln.lower():
+                picked = ln
+                break
+        if not picked:
+            for ln in lines:
+                if ln.startswith("- "):
+                    picked = ln
+                    break
+        if not picked:
+            return ""
+        if picked.startswith("- "):
+            picked = picked[2:].strip()
+        picked = _RECALL_META_PREFIX_RE.sub("", picked).strip()
+        picked = sanitize_public_text(picked)
+        if len(picked) > 140:
+            picked = picked[:139].rstrip() + "…"
+        return picked
+
+    async def _dispatch_jargon_research_safe(self, payload: Dict[str, Any], *, term: str) -> None:
+        if self._client is None:
+            return
+        try:
+            res = await self._client.post_board(payload)
+            msg_obj = res.get("message") if isinstance(res.get("message"), dict) else {}
+            msg_id = msg_obj.get("id") or res.get("message_id")
+            self.ctx.logger.info(
+                f"黑话高频词 {term!r} 在 MaiGO 尚无公开收录，已后台派查 hermes_research（board_msg=#{msg_id}）"
+            )
+        except MaiGOClientError as exc:
+            self.ctx.logger.warning(f"黑话高频词后台派查投递 MaiGO 失败（term={term!r}）: {exc}")
+
+    @HookHandler(
+        "jargon.inference.before_finalize",
+        description="宿主黑话推断落库前联动 MaiGO 公开见闻校准释义，并将未收录高频词后台静默派给 Hermes 核查",
+    )
+    async def bridge_jargon_inference(self, **kwargs: Any) -> Dict[str, Any]:
+        if (
+            not self.config.plugin.enabled
+            or not self.config.research.enabled
+            or not self.config.research.jargon_bridge_enabled
+            or self._tracker is None
+            or self._client is None
+        ):
+            return {"action": "continue"}
+        if kwargs.get("is_jargon") is not True:
+            return {"action": "continue"}
+
+        session_id = str(kwargs.get("session_id") or "").strip()
+        if not session_id:
+            return {"action": "continue"}
+        # 严格只对白名单互通群生效，私聊与非白名单群严禁触发跨端检索或外发查证
+        vis = await self._tracker.resolve_visibility(session_id)
+        if vis != "group":
+            return {"action": "continue"}
+
+        raw_term = " ".join(str(kwargs.get("content") or "").split()).strip()
+        if len(raw_term) < 2 or len(raw_term) > 24:
+            return {"action": "continue"}
+        if sanitize_public_text(raw_term) != raw_term:
+            return {"action": "continue"}
+        bot_nick = (await self._resolve_bot_nickname()).strip().lower()
+        if bot_nick and raw_term.lower() == bot_nick:
+            return {"action": "continue"}
+        if self._tracker.is_known_actor_name(session_id, raw_term):
+            return {"action": "continue"}
+
+        branch_id = (self.config.server.branch_id or "maibot").strip().lower()
+        recalled = ""
+        try:
+            recalled = (
+                await self._client.recall_life(
+                    query=raw_term,
+                    days=60,
+                    limit=2,
+                    target_visibility="public",
+                    branch_id=branch_id,
+                    source="world",
+                    high_confidence_only=True,
+                    timeout_ms=int(self.config.research.jargon_recall_timeout_ms),
+                )
+            ).strip()
+        except MaiGOClientError as exc:
+            self.ctx.logger.debug(f"黑话前置查询 MaiGO 公开见闻失败（静默放行，term={raw_term!r}）: {exc}")
+
+        snippet = self._extract_jargon_reference_snippet(recalled, term=raw_term)
+        if snippet:
+            base_meaning = " ".join(str(kwargs.get("meaning") or "").split()).strip()
+            if "外界出处参考：" not in base_meaning:
+                enriched = f"{base_meaning}（外界出处参考：{snippet}）" if base_meaning else f"外界出处参考：{snippet}"
+                self.ctx.logger.info(f"黑话 {raw_term!r} 已命中 MaiGO 公开见闻，校准补充外界出处")
+                return {"action": "continue", "modified_kwargs": {**kwargs, "meaning": enriched}}
+            return {"action": "continue"}
+
+        # 未命中 MaiGO 时若累计次数已跨过推断门槛（>=4），异步无阻塞派单给 Hermes 甄别是否属公开热梗/技术词
+        raw_count = kwargs.get("count")
+        count = int(raw_count) if isinstance(raw_count, (int, float)) else 0
+        if count >= 4:
+            now_ms = int(self._clock_ms())
+            dedup_key = raw_term.lower()
+            dedup_win = max(0, int(self.config.research.dedup_window_ms))
+            last_same = self._recent_research_queries.get(dedup_key)
+            is_dedup = bool(last_same is not None and dedup_win > 0 and now_ms - last_same < dedup_win)
+            cd_ms = max(0, int(self.config.research.cooldown_ms))
+            is_throttled = bool(not is_dedup and cd_ms > 0 and now_ms - self._last_research_ms < cd_ms)
+            if not is_dedup and not is_throttled:
+                self._last_research_ms = now_ms
+                self._recent_research_queries[dedup_key] = now_ms
+                if dedup_win > 0 and len(self._recent_research_queries) > 64:
+                    self._recent_research_queries = {
+                        k: ts for k, ts in self._recent_research_queries.items() if now_ms - ts < dedup_win
+                    }
+                target_branch = (self.config.research.target_branch or "hermes_research").strip().lower()
+                digest = hashlib.sha1(dedup_key.encode("utf-8")).hexdigest()[:10]
+                bucket = now_ms // max(dedup_win, 60_000)
+                payload = {
+                    "idempotency_key": f"research:jargon:{digest}:{bucket}",
+                    "branch_id": branch_id,
+                    "to": [target_branch],
+                    "kind": "browsed",
+                    "visibility": "group",
+                    "summary": f"后台查证：{raw_term}",
+                    "reaction": (
+                        f"群聊高频黑话候选（累计 {count} 次）；请查全网与B站核实是否为公开网络热梗或技术名词，"
+                        "若是全网无公开出处的纯群内自造私梗则直接跳过不写入 MaiGO。"
+                    ),
+                }
+                self._spawn_background(
+                    self._dispatch_jargon_research_safe(payload, term=raw_term),
+                    name="maigo_adapter.jargon_research",
+                )
         return {"action": "continue"}
 
     async def _send_events_safe(self, events: List[Dict[str, Any]]) -> None:

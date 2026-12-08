@@ -292,6 +292,16 @@ class ResearchConfig(PluginConfigBase):
         le=120_000,
         description="两次现场联网搜索之间的短冷却间隔（毫秒）",
     )
+    jargon_bridge_enabled: bool = Field(
+        default=True,
+        description="是否在宿主黑话含义推断落库前联动 MaiGO 公开外界见闻校准释义，并对未收录高频词后台静默派查",
+    )
+    jargon_recall_timeout_ms: int = Field(
+        default=1_500,
+        ge=300,
+        le=3_500,
+        description="黑话钩子查询 MaiGO 外界见闻的短超时预算（毫秒，严格低于宿主 5 秒钩子上限）",
+    )
 
 
 class EmbodiedConfig(PluginConfigBase):

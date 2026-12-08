@@ -456,3 +456,145 @@ async def test_lookup_unknown_topic_hermes_timeout_and_missing_bin_degrade_grace
         assert len(client.posted_boards) == 2
     finally:
         await plugin_missing.on_unload()
+
+
+class _JargonRecallStubClient(_BoardStubClient):
+    """支持按 query 模拟 MaiGO recall_life 返回的黑话联动替身。"""
+
+    def __init__(self, recall_map: Dict[str, str]) -> None:
+        super().__init__()
+        self.recall_map = dict(recall_map)
+        self.recall_calls: List[Dict[str, Any]] = []
+
+    async def recall_life(self, **kwargs: Any) -> str:
+        self.recall_calls.append(dict(kwargs))
+        q = str(kwargs.get("query") or "").strip()
+        return self.recall_map.get(q, "未检索到相关记录。")
+
+
+async def test_jargon_bridge_enriches_meaning_with_literal_maigo_match_only() -> None:
+    """验证黑话钩子仅在 MaiGO 公开外界见闻严格字面命中时补充出处，模糊语义结果绝不误污染。"""
+    host = FakeHost()
+    client = _JargonRecallStubClient(
+        {
+            "齿轮秘闻梗": (
+                "- [#42 · 2026-12-08 得知 · 外界资讯 · 已证实] "
+                "齿轮秘闻梗：虚构测试热梗源自蒸汽工坊演示 链接：https://example.com/gear"
+            ),
+            "模糊语义词": "- [#43 · 2026-12-08 得知 · 外界资讯] 无关的近期实验记录",
+        }
+    )
+    clock = ManualClock(1_955_000_000_000)
+    plugin = _make_embodied_plugin(host, client, clock, sleeps=[])
+    await plugin.on_load()
+    try:
+        # 先让白名单会话入栈识别为 group
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u1", "最近大家总聊齿轮秘闻梗")
+        )
+
+        # 1. 严格字面命中 -> 将公开出处精简拼入 meaning，且不再重复后台派查
+        hook1 = await plugin.bridge_jargon_inference(
+            session_id=WHITELIST_STREAM_ID,
+            content="齿轮秘闻梗",
+            count=4,
+            is_jargon=True,
+            meaning="群友常用来吐槽模组连锁爆炸的梗",
+        )
+        assert "modified_kwargs" in hook1
+        enriched = hook1["modified_kwargs"]["meaning"]
+        assert "外界出处参考：" in enriched
+        assert "虚构测试热梗源自蒸汽工坊演示" in enriched
+        assert "https://example.com/gear" in enriched
+        assert len(client.recall_calls) == 1
+        assert client.recall_calls[0]["target_visibility"] == "public"
+        assert client.recall_calls[0]["source"] == "world"
+        assert client.posted_boards == []
+
+        # 2. 模糊召回文本中不含原词字面匹配（count=2 未达 4 次门槛）-> 原样放行绝不张冠李戴
+        hook2 = await plugin.bridge_jargon_inference(
+            session_id=WHITELIST_STREAM_ID,
+            content="模糊语义词",
+            count=2,
+            is_jargon=True,
+            meaning="本群原意释义",
+        )
+        assert "modified_kwargs" not in hook2
+        await plugin.flush_pending_tasks()
+        assert client.posted_boards == []
+    finally:
+        await plugin.on_unload()
+
+
+async def test_jargon_bridge_dispatches_unseen_high_freq_and_isolates_private_or_nicknames() -> None:
+    """验证未收录高频黑话触发无阻塞后台查证，同时隔离私聊、非白名单群、昵称与长账号。"""
+    host = FakeHost()
+    client = _JargonRecallStubClient({})
+    clock = ManualClock(1_956_000_000_000)
+    plugin = _make_embodied_plugin(host, client, clock, sleeps=[])
+    await plugin.on_load()
+    try:
+        # 入栈：白名单群（含已知发言人昵称）、非白名单群、私聊
+        await plugin.track_inbound_message(
+            message={
+                "session_id": WHITELIST_STREAM_ID,
+                "platform": "qq",
+                "processed_plain_text": "飞艇新热词最近总刷到",
+                "message_info": {
+                    "group_info": {"group_id": WHITELIST_GROUP_ID, "group_name": WHITELIST_GROUP_NAME},
+                    "user_info": {"user_id": "556677", "user_nickname": "阿哲"},
+                },
+            }
+        )
+        await plugin.track_inbound_message(
+            message=_group_inbound("999999", "stream-other-group", "u9", "非白名单群里的神秘词")
+        )
+        await plugin.track_inbound_message(
+            message={
+                "session_id": "private-stream-1",
+                "platform": "qq",
+                "processed_plain_text": "私聊专属暗语",
+                "message_info": {"user_info": {"user_id": "778899", "user_nickname": "好友甲"}},
+            }
+        )
+
+        # 1. 白名单群未命中 MaiGO 且 count >= 4 -> 异步派单后台查证，标记仅公开梗入库、私梗跳过
+        res_wl = await plugin.bridge_jargon_inference(
+            session_id=WHITELIST_STREAM_ID,
+            content="飞艇新热词",
+            count=4,
+            is_jargon=True,
+            meaning="某种群里讨论的飞行载具流行词",
+        )
+        assert "modified_kwargs" not in res_wl
+        await plugin.flush_pending_tasks()
+        assert len(client.posted_boards) == 1
+        board_req = client.posted_boards[0]
+        assert board_req["to"] == ["hermes_research"]
+        assert board_req["visibility"] == "group"
+        assert "飞艇新热词" in board_req["summary"]
+        assert "纯群内自造私梗则直接跳过不写入 MaiGO" in board_req["reaction"]
+
+        # 2. 非白名单群、私聊、群友昵称、带 @ 或长数字词条、is_jargon=False 一律跳过不查不派
+        calls_before = len(client.recall_calls)
+        clock.advance(200_000)
+        for sid, term, is_j in (
+            ("stream-other-group", "非白名单新词", True),
+            ("private-stream-1", "私聊暗语词", True),
+            (WHITELIST_STREAM_ID, "阿哲", True),
+            (WHITELIST_STREAM_ID, "@123456", True),
+            (WHITELIST_STREAM_ID, "正常高频常规词", False),
+        ):
+            r = await plugin.bridge_jargon_inference(
+                session_id=sid,
+                content=term,
+                count=8,
+                is_jargon=is_j,
+                meaning="任意释义",
+            )
+            assert "modified_kwargs" not in r
+        await plugin.flush_pending_tasks()
+        assert len(client.recall_calls) == calls_before
+        assert len(client.posted_boards) == 1
+    finally:
+        await plugin.on_unload()

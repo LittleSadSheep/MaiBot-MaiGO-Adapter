@@ -254,6 +254,17 @@ class SessionTracker:
                 return actor.display_name.strip()
         return ""
 
+    def is_known_actor_name(self, session_id: str, candidate: str) -> bool:
+        """判断词条是否命中本会话近期出现过的群友称呼，避免把群内专属外号当外部热梗派查。"""
+        clean = " ".join(str(candidate or "").split()).strip().lower()
+        if not clean:
+            return False
+        for actor in self._recent_actors.get(session_id, ()):
+            name = " ".join(actor.display_name.split()).strip().lower()
+            if name and (clean == name or clean in name or (len(name) >= 2 and name in clean)):
+                return True
+        return False
+
     def resolve_group_by_target(
         self,
         target: str,
