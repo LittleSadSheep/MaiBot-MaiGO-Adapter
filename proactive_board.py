@@ -1,0 +1,733 @@
+"""真人感主动搬运与择群分享调度器（待分享口袋 + 动态气氛守门 + 六道护栏）。
+
+设计原则（模拟真实人类刷手机后的分享节奏）：
+1. 跨端精选分享（来自 MaiGO 留言板 ``@maibot``，如 B 站/频道/RSS 顺手看到的宝藏内容）
+   不立即盲发，先进入带保质期（默认 5 小时）的持久化待分享口袋并叠加随机人类延迟；
+2. 严守单线程心智占用（「俩手一个脑子」）：正在直播或麦麦自身刚密集聊天时暂缓；
+3. 严守六道社交护栏：
+   - 隐私红线：绝不将 ``private`` 留言带入群聊；
+   - 深夜免打扰：夜间静默且过期条目自然作废，不在早晨集中补发轰炸；
+   - 无人回应自动闭嘴：某群上次主动冒泡后若尚无真人说话，锁定该群直到真人开口再解锁；
+   - 氛围择时：群里正密集聊无关话题时暂缓；若恰好聊到同类词则高分顺势接茬，否则等待适度冷群暖场；
+   - 动态群画像宁缺毋滥：仅记录多人多次高频出现的活跃词，低置信度或疑似反串语气直接忽略不硬整；
+   - 单条单发 + 冷却 + 每日上限：同一条分享最多只发往 1 个最合适群，只发一句话吐槽+链接（不转封面），
+     并把最终“说不说”的把关权交给直面当前真实群聊语境的 Maisaka。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import random
+import re
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .context_cache import SessionTracker
+
+_KEEP_SEEN_IDS = 300
+_MAX_RECENT_GROUP_MSGS = 24
+_TOPIC_MATCH_WINDOW_MS = 15 * 60 * 1000
+_RECENT_BUSY_COUNT_WINDOW_MS = 5 * 60 * 1000
+_PROFILE_WINDOW_MS = 24 * 60 * 60 * 1000
+_LIVE_STALE_DEFAULT_MS = 180_000
+
+# 提取英文技术词与连续中文片段，再对中文片段做去虚词 2~4 字滑窗切分以精准匹配无空格中文聊天
+_ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+#.-]{1,23}")
+_ZH_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+# 含这些高频虚词/助词/代词的边界不适合作为独立话题核心词
+_ZH_FUNC_CHARS = frozenset("的了是在我你他她它也都要就会很把被给让对和与及跟或但而却又还再才只就这那哪谁吗呢吧啊呀哇哦嗯哈草个些")
+_STOPWORDS = frozenset(
+    {
+        "这个",
+        "那个",
+        "什么",
+        "怎么",
+        "感觉",
+        "真的",
+        "假的",
+        "不是",
+        "可以",
+        "就是",
+        "一下",
+        "大家",
+        "今天",
+        "刚才",
+        "现在",
+        "有点",
+        "好像",
+        "其实",
+        "但是",
+        "所以",
+        "因为",
+        "如果",
+        "已经",
+        "还是",
+        "哈哈",
+        "确实",
+        "笑死",
+        "离谱",
+        "不错",
+        "应该",
+        "可能",
+        "知道",
+        "觉得",
+        "看看",
+        "有没有",
+        "怎么样",
+        "为什么",
+        "一个",
+        "我们",
+        "你们",
+        "他们",
+        "最近",
+        "刷到",
+        "视频",
+        "内容",
+        "方面",
+        "时候",
+        "东西",
+    }
+)
+# 含明显反串、阴阳怪气或玩梗标记的句子不计入群画像统计，防止误把反串当真心话
+_SARCASM_MARKERS = ("反串", "狗头", "/s", "赢麻了", "典中典", "孝死", "真的假的", "急了")
+
+_SOURCE_LABELS = {
+    "bilibili_ops": "B站",
+    "tg_channels": "频道",
+    "rss_collector": "订阅源",
+    "x_ops": "X",
+    "hermes_research": "外网",
+    "daily_feeder": "网上",
+}
+
+
+def _default_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _default_rand_int(lo: int, hi: int) -> int:
+    if hi <= lo:
+        return lo
+    return random.randint(lo, hi)
+
+
+def _extract_tokens(text: str) -> List[str]:
+    """抽取用于中文无空格聊天话题撞车与群画像统计的标准化关键词（英文词 + 去虚词 2~4 字中文滑窗）。"""
+    if not text:
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+
+    for m in _ASCII_TOKEN_RE.findall(text):
+        tok = m.strip().lower()
+        if len(tok) >= 2 and tok not in _STOPWORDS and not tok.isdigit() and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+
+    for run in _ZH_RUN_RE.findall(text):
+        # 按虚词切开连续中文块，避免把“的/了/在/我”等粘进话题词里
+        segs = [s for s in re.split(f"[{re.escape(''.join(_ZH_FUNC_CHARS))}]", run) if len(s) >= 2]
+        for seg in segs:
+            n = len(seg)
+            for size in (4, 3, 2):
+                if n < size:
+                    continue
+                for i in range(0, n - size + 1):
+                    gram = seg[i : i + size]
+                    if gram in _STOPWORDS or gram in seen:
+                        continue
+                    seen.add(gram)
+                    out.append(gram)
+    return out
+
+
+def _looks_sarcastic(text: str) -> bool:
+    """粗筛明显反串或阴阳怪气句式，避免写入动态群画像。"""
+    low = (text or "").lower()
+    return any(marker in low for marker in _SARCASM_MARKERS)
+
+
+def _has_active_live_session(active_sessions: Sequence[Dict[str, Any]], *, now_ms: int) -> bool:
+    """判断 MaiGO 当前是否存在健康在播的直播/游戏场次（供单线程心智门控使用）。"""
+    for item in active_sessions:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "active").strip().lower()
+        if status != "active":
+            continue
+        last_hb = int(item.get("last_heartbeat_ms") or item.get("started_at_ms") or 0)
+        if last_hb > 0 and now_ms - last_hb > _LIVE_STALE_DEFAULT_MS:
+            continue
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class ProactiveShareSettings:
+    """主动搬运与择群分享运行参数。"""
+
+    enabled: bool = True
+    platform: str = "qq"
+    self_branch_id: str = "maibot"
+    allowed_group_ids: Tuple[str, ...] = ()
+    stash_ttl_ms: int = 300 * 60 * 1000
+    quiet_start_hour: int = 1
+    quiet_end_hour: int = 9
+    timezone_offset_hours: int = 8
+    group_cooldown_ms: int = 180 * 60 * 1000
+    daily_limit: int = 3
+    min_delay_ms: int = 45_000
+    max_delay_ms: int = 150_000
+    busy_chat_window_ms: int = 180_000
+    self_busy_window_ms: int = 120_000
+    cold_group_min_idle_ms: int = 15 * 60 * 1000
+    skip_when_live: bool = True
+    unanswered_lock_limit: int = 1
+    group_profile_auto_enabled: bool = True
+
+
+@dataclass
+class StashedBoardShare:
+    """存放在待分享口袋里的单条精选搬运素材。"""
+
+    message_id: int
+    source_branch: str
+    visibility: str
+    summary: str
+    reaction: str
+    links: List[Dict[str, str]]
+    created_at_ms: int
+    ready_at_ms: int
+    expires_at_ms: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "message_id": self.message_id,
+            "source_branch": self.source_branch,
+            "visibility": self.visibility,
+            "summary": self.summary,
+            "reaction": self.reaction,
+            "links": list(self.links),
+            "created_at_ms": self.created_at_ms,
+            "ready_at_ms": self.ready_at_ms,
+            "expires_at_ms": self.expires_at_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> Optional["StashedBoardShare"]:
+        try:
+            msg_id = int(data["message_id"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return cls(
+            message_id=msg_id,
+            source_branch=str(data.get("source_branch") or ""),
+            visibility=str(data.get("visibility") or "public"),
+            summary=str(data.get("summary") or ""),
+            reaction=str(data.get("reaction") or ""),
+            links=[dict(x) for x in (data.get("links") or ()) if isinstance(x, dict)],
+            created_at_ms=int(data.get("created_at_ms") or 0),
+            ready_at_ms=int(data.get("ready_at_ms") or 0),
+            expires_at_ms=int(data.get("expires_at_ms") or 0),
+        )
+
+
+@dataclass
+class GroupRuntimeState:
+    """单个白名单群的实时气氛、冷却、无人回应计数与高置信度滚动主题。"""
+
+    last_human_ms: int = 0
+    last_shared_ms: int = 0
+    unanswered_shares: int = 0
+    confident_topics: List[str] = field(default_factory=list)
+    # 近期真人消息仅在内存窗口滚动保存，不落盘原文，防止无谓堆积群聊记录
+    recent_messages: List[Tuple[int, str, str]] = field(default_factory=list)
+
+    def to_persisted_dict(self) -> Dict[str, Any]:
+        return {
+            "last_human_ms": self.last_human_ms,
+            "last_shared_ms": self.last_shared_ms,
+            "unanswered_shares": self.unanswered_shares,
+            "confident_topics": list(self.confident_topics),
+        }
+
+    @classmethod
+    def from_persisted_dict(cls, data: Dict[str, Any]) -> "GroupRuntimeState":
+        return cls(
+            last_human_ms=int(data.get("last_human_ms") or 0),
+            last_shared_ms=int(data.get("last_shared_ms") or 0),
+            unanswered_shares=max(0, int(data.get("unanswered_shares") or 0)),
+            confident_topics=[str(x) for x in (data.get("confident_topics") or ()) if str(x).strip()][:8],
+        )
+
+
+class ProactiveBoardDispatcher:
+    """消费 MaiGO 跨端留言板中的精选分享，经待分享口袋与六道护栏择群触发 Maisaka 主动发声。"""
+
+    def __init__(
+        self,
+        ctx: Any,
+        tracker: SessionTracker,
+        settings: ProactiveShareSettings,
+        *,
+        state_path: Optional[Path],
+        logger: Optional[logging.Logger] = None,
+        clock_ms: Callable[[], int] = _default_now_ms,
+        rand_int: Callable[[int, int], int] = _default_rand_int,
+    ) -> None:
+        self._ctx = ctx
+        self._tracker = tracker
+        self._settings = settings
+        self._state_path = state_path
+        self._logger = logger or logging.getLogger("plugin.maigo_adapter")
+        self._clock_ms = clock_ms
+        self._rand_int = rand_int
+
+        self._seen_ids: List[int] = []
+        self._stash: List[StashedBoardShare] = []
+        self._groups: Dict[str, GroupRuntimeState] = {}
+        self._daily_date: str = ""
+        self._daily_count: int = 0
+        self._self_reply_times_ms: List[int] = []
+
+    def update_settings(self, settings: ProactiveShareSettings) -> None:
+        self._settings = settings
+
+    def load(self) -> None:
+        """从插件数据目录加载已处理留言、待分享口袋与各群冷却/无人回应状态。"""
+        if self._state_path is None or not self._state_path.exists():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            self._logger.warning(f"读取主动分享状态失败（{self._state_path}），从空状态起步: {exc}")
+            return
+        self._seen_ids = [int(x) for x in (raw.get("seen_ids") or ())][- _KEEP_SEEN_IDS:]
+        self._stash = [
+            item
+            for entry in (raw.get("stash") or ())
+            if isinstance(entry, dict)
+            for item in [StashedBoardShare.from_dict(entry)]
+            if item is not None
+        ]
+        groups_raw = raw.get("groups")
+        if isinstance(groups_raw, dict):
+            self._groups = {
+                str(gid): GroupRuntimeState.from_persisted_dict(val)
+                for gid, val in groups_raw.items()
+                if isinstance(val, dict)
+            }
+        self._daily_date = str(raw.get("daily_date") or "")
+        self._daily_count = max(0, int(raw.get("daily_count") or 0))
+
+    def save(self) -> None:
+        """原子写盘持久化主动分享状态，重启后不丢冷却计数、不重复发声。"""
+        if self._state_path is None:
+            return
+        payload = {
+            "seen_ids": self._seen_ids[-_KEEP_SEEN_IDS:],
+            "stash": [item.to_dict() for item in self._stash],
+            "groups": {gid: st.to_persisted_dict() for gid, st in self._groups.items()},
+            "daily_date": self._daily_date,
+            "daily_count": self._daily_count,
+        }
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._state_path)
+        except OSError as exc:
+            self._logger.error(f"保存主动分享状态失败（{self._state_path}）: {exc}")
+
+    def _local_dt(self, ts_ms: int) -> datetime:
+        tz = timezone(timedelta(hours=self._settings.timezone_offset_hours))
+        return datetime.fromtimestamp(ts_ms / 1000.0, tz=tz)
+
+    def _is_quiet_hours(self, ts_ms: int) -> bool:
+        """判断当前本地时刻是否落在深夜免打扰区间（支持跨零点配置）。"""
+        start = self._settings.quiet_start_hour
+        end = self._settings.quiet_end_hour
+        if start == end:
+            return False
+        hour = self._local_dt(ts_ms).hour
+        if start < end:
+            return start <= hour < end
+        return hour >= start or hour < end
+
+    def _rollover_daily_counter(self, ts_ms: int) -> None:
+        day_key = self._local_dt(ts_ms).strftime("%Y-%m-%d")
+        if self._daily_date != day_key:
+            self._daily_date = day_key
+            self._daily_count = 0
+
+    def _group_state(self, group_id: str) -> GroupRuntimeState:
+        return self._groups.setdefault(group_id, GroupRuntimeState())
+
+    def _refresh_confident_topics(self, st: GroupRuntimeState, now_ms: int) -> None:
+        """仅基于多名群友多次重复提及的词更新高置信度活跃话题；低置信度一律留空。"""
+        if not self._settings.group_profile_auto_enabled:
+            st.confident_topics = []
+            return
+        cutoff = now_ms - _PROFILE_WINDOW_MS
+        token_counts: Dict[str, int] = {}
+        token_senders: Dict[str, set[str]] = {}
+        for ts_ms, sender_id, text in st.recent_messages:
+            if ts_ms < cutoff or _looks_sarcastic(text):
+                continue
+            for tok in _extract_tokens(text):
+                token_counts[tok] = token_counts.get(tok, 0) + 1
+                token_senders.setdefault(tok, set()).add(sender_id or "anon")
+        # 严守宁缺毋滥：至少 2 位不同群友且累计提及 >= 3 次才算高置信度活跃方向，否则留空
+        qualified = [
+            (count, len(tok), tok)
+            for tok, count in token_counts.items()
+            if count >= 3 and len(token_senders.get(tok, ())) >= 2
+        ]
+        # 按出现次数降序、词长降序排列，并将被更长同频词包含的短子串折叠去重（如“机械”折叠到“机械动力”）
+        qualified.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        kept: List[str] = []
+        for count, _length, tok in qualified:
+            if any(tok in existing and token_counts.get(existing, 0) >= count for existing in kept):
+                continue
+            kept.append(tok)
+            if len(kept) >= 6:
+                break
+        st.confident_topics = kept
+
+    def record_human_activity(self, *, group_id: str, sender_id: str, text: str) -> None:
+        """记录白名单群真人入站消息：立刻解除该群无人回应锁定，并更新实时气氛与高置信度话题。"""
+        gid = (group_id or "").strip()
+        if not gid:
+            return
+        if self._settings.allowed_group_ids and gid not in self._settings.allowed_group_ids:
+            return
+        now_ms = int(self._clock_ms())
+        st = self._group_state(gid)
+        was_locked = st.unanswered_shares > 0
+        st.last_human_ms = now_ms
+        # 只要群里有真人再次发言，立即解除冷场自说自话锁
+        st.unanswered_shares = 0
+        clean_text = " ".join((text or "").split()).strip()
+        if clean_text:
+            st.recent_messages.append((now_ms, (sender_id or "").strip(), clean_text[:160]))
+            if len(st.recent_messages) > _MAX_RECENT_GROUP_MSGS:
+                del st.recent_messages[:-_MAX_RECENT_GROUP_MSGS]
+            self._refresh_confident_topics(st, now_ms)
+        if was_locked:
+            self.save()
+
+    def record_self_reply(self, *, group_id: str = "") -> None:
+        """记录麦麦自身发出聊天回复的时间，用于「俩手一个脑子」密集用脑避让。"""
+        del group_id
+        now_ms = int(self._clock_ms())
+        self._self_reply_times_ms.append(now_ms)
+        cutoff = now_ms - max(self._settings.self_busy_window_ms, 60_000)
+        self._self_reply_times_ms = [t for t in self._self_reply_times_ms if t >= cutoff][-16:]
+
+    def _is_self_chat_busy(self, now_ms: int) -> bool:
+        """过去 self_busy_window_ms 内麦麦连回 >= 2 条消息视为正高强度聊天，暂缓搬运手机见闻。"""
+        win = self._settings.self_busy_window_ms
+        if win <= 0:
+            return False
+        recent = [t for t in self._self_reply_times_ms if now_ms - t <= win]
+        return len(recent) >= 2
+
+    def ingest_board_messages(
+        self,
+        board_messages: Sequence[Dict[str, Any]],
+        *,
+        visibility: str = "group",
+    ) -> int:
+        """把提及本端的新留言收入待分享口袋（严格过滤私密内容、自身留言并按 ID 去重）。"""
+        if not self._settings.enabled:
+            return 0
+        vis_norm = (visibility or "group").strip().lower()
+        # 隐私红线：private 视图拉出的留言绝不进入群聊待分享口袋
+        if vis_norm == "private":
+            return 0
+        now_ms = int(self._clock_ms())
+        added = 0
+        seen_set = set(self._seen_ids)
+        for msg in board_messages:
+            if not isinstance(msg, dict):
+                continue
+            try:
+                msg_id = int(msg.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if msg_id <= 0 or msg_id in seen_set:
+                continue
+            src_branch = str(msg.get("source_branch") or "").strip().lower()
+            if src_branch == self._settings.self_branch_id:
+                continue
+            msg_vis = str(msg.get("visibility") or vis_norm).strip().lower()
+            if msg_vis == "private":
+                continue
+
+            summary = " ".join(str(msg.get("summary") or "").split()).strip()
+            reaction = " ".join(str(msg.get("reaction") or "").split()).strip()
+            if not summary and not reaction:
+                continue
+
+            links: List[Dict[str, str]] = []
+            for mat in msg.get("materials") or ():
+                if not isinstance(mat, dict) or str(mat.get("kind") or "").lower() != "link":
+                    continue
+                url = " ".join(str(mat.get("url") or "").split()).strip()
+                if url.startswith(("http://", "https://")):
+                    links.append({"url": url, "title": str(mat.get("title") or "").strip()[:80]})
+
+            created_at_ms = int(msg.get("created_at_ms") or now_ms)
+            expires_at_ms = created_at_ms + self._settings.stash_ttl_ms
+            seen_set.add(msg_id)
+            self._seen_ids.append(msg_id)
+            if len(self._seen_ids) > _KEEP_SEEN_IDS:
+                del self._seen_ids[:-_KEEP_SEEN_IDS]
+
+            # 已经超过口袋保质期的旧留言直接记已见丢弃，绝不补发过期内容
+            if expires_at_ms <= now_ms:
+                continue
+
+            delay_ms = self._rand_int(self._settings.min_delay_ms, max(self._settings.min_delay_ms, self._settings.max_delay_ms))
+            ready_at_ms = max(now_ms, created_at_ms) + delay_ms
+            self._stash.append(
+                StashedBoardShare(
+                    message_id=msg_id,
+                    source_branch=src_branch,
+                    visibility=msg_vis,
+                    summary=summary[:240],
+                    reaction=reaction[:160],
+                    links=links[:3],
+                    created_at_ms=created_at_ms,
+                    ready_at_ms=ready_at_ms,
+                    expires_at_ms=expires_at_ms,
+                )
+            )
+            added += 1
+
+        if added > 0:
+            self.save()
+        return added
+
+    def _score_group_for_share(
+        self,
+        group_id: str,
+        share: StashedBoardShare,
+        *,
+        now_ms: int,
+    ) -> Optional[Tuple[float, str, List[str]]]:
+        """评估某个候选群此刻是否适合发这条分享；不适合返回 None，适合返回 (得分, 模式, 群活跃词)。"""
+        st = self._group_state(group_id)
+        # 护栏 1：无人回应锁死，绝不连着自说自话
+        if st.unanswered_shares >= self._settings.unanswered_lock_limit:
+            return None
+        # 护栏 2：单群冷却
+        if st.last_shared_ms > 0 and now_ms - st.last_shared_ms < self._settings.group_cooldown_ms:
+            return None
+
+        share_tokens = set(
+            _extract_tokens(
+                f"{share.summary} {share.reaction} {' '.join(lk.get('title', '') for lk in share.links)}"
+            )
+        )
+
+        # 检查该群最近 15 分钟真实消息，判断是否正在聊同类话题或正忙于无关对话
+        recent_15m = [item for item in st.recent_messages if now_ms - item[0] <= _TOPIC_MATCH_WINDOW_MS]
+        recent_5m = [item for item in recent_15m if now_ms - item[0] <= _RECENT_BUSY_COUNT_WINDOW_MS]
+        recent_tokens: set[str] = set()
+        for _, _, txt in recent_15m:
+            recent_tokens.update(_extract_tokens(txt))
+        overlap = share_tokens & recent_tokens
+
+        # 路径 A1：群里近期刚好聊到相近话题/同类梗 -> 顺势接茬（高优先级）
+        if len(overlap) >= 2 or (len(overlap) == 1 and any(len(tok) >= 3 for tok in overlap)):
+            score = 100.0 + len(overlap) * 10.0
+            if st.confident_topics and (share_tokens & set(st.confident_topics)):
+                score += 15.0
+            return score, "topic_match", list(st.confident_topics)
+
+        # 护栏 3：未命中同类话题时，若群里刚有密集无关聊天或 3 分钟内刚有人发言 -> 暂缓不硬插话
+        if st.last_human_ms > 0 and now_ms - st.last_human_ms < self._settings.busy_chat_window_ms:
+            return None
+        if len(recent_5m) >= 4:
+            return None
+
+        # 路径 A2：冷群暖场窗口（安静超过 cold_group_min_idle_minutes；冷启动尚无记录时仅兜底允许）
+        idle_ms = (now_ms - st.last_human_ms) if st.last_human_ms > 0 else self._settings.cold_group_min_idle_ms
+        if idle_ms < self._settings.cold_group_min_idle_ms:
+            return None
+
+        score = 50.0
+        # 更偏向近期活跃过但眼下刚好静下来的群，其次命中高置信度群活跃主题加分
+        if st.last_human_ms > 0:
+            score += 20.0
+            idle_hours = idle_ms / 3_600_000.0
+            score -= min(idle_hours, 24.0) * 0.5
+        if st.confident_topics and (share_tokens & set(st.confident_topics)):
+            score += 25.0
+        return score, "cold_group", list(st.confident_topics)
+
+    def _build_proactive_prompt(self, share: StashedBoardShare, *, mode: str, group_topics: Sequence[str]) -> str:
+        """构造「一句话吐槽 + 原始链接」的自然主动发声提示，并将最终否决权交给 Maisaka。"""
+        where = _SOURCE_LABELS.get(share.source_branch, "网上")
+        link_block = ""
+        if share.links:
+            primary = share.links[0]
+            url = primary["url"]
+            title = primary.get("title") or ""
+            link_block = f"\n原始链接：{url}" + (f"（{title}）" if title else "")
+        react_line = f"\n你当时顺手的想法：{share.reaction}" if share.reaction else ""
+        scene_hint = (
+            "看群里大家最近刚好聊到相近话题，如果觉得顺手可以顺势接一嘴把链接甩出来。"
+            if mode == "topic_match"
+            else "群里这会儿比较安静，如果觉得这群里的大家会感兴趣，可以随手冒个泡分享一下。"
+        )
+        profile_line = (
+            f"\n（该群近期较常聊的方向：{', '.join(group_topics)}；若群风向已变以最新聊天记录为准）"
+            if group_topics
+            else ""
+        )
+        return (
+            f"你刚才空闲刷{where}时顺手看到一个挺有意思的内容：{share.summary}{react_line}{link_block}\n"
+            f"{scene_hint}{profile_line}\n"
+            "【表达与把关要求】\n"
+            "1. 先看一眼上面最近的真实群聊记录：如果大家正在严肃讨论正事、氛围不对、有人在反串阴阳，"
+            "或者你觉得这个群友会雷这个内容，就直接跳过什么都不发，千万别硬插话；\n"
+            "2. 如果决定发，就像真人随手搬运一样：只用你自己自然口吻写一两句随口吐槽/安利，顺手把原始链接贴出来即可；"
+            "不要照抄摘要、不要装新闻播报机、也不要发封面图。"
+        )
+
+    async def _resolve_group_to_stream(self, group_id: str) -> Optional[str]:
+        try:
+            raw = await self._ctx.chat.get_stream_by_group_id(group_id, platform=self._settings.platform)
+        except Exception as exc:
+            self._logger.warning(f"主动分享查询群 {group_id} 会话失败: {exc}")
+            return None
+        stream = raw.get("stream") if isinstance(raw, dict) and isinstance(raw.get("stream"), dict) else raw
+        if isinstance(stream, dict) and stream.get("stream_id"):
+            return str(stream["stream_id"])
+        return None
+
+    async def tick(self, *, active_sessions: Sequence[Dict[str, Any]] = ()) -> List[Tuple[int, str]]:
+        """巡检待分享口袋：清理过期素材，并在全部护栏放行时择最优单群触发主动发声。"""
+        if not self._settings.enabled:
+            return []
+        now_ms = int(self._clock_ms())
+        self._rollover_daily_counter(now_ms)
+
+        # 1. 先清理超出 4~6 小时保质期的旧条目：过了时机就自然忘掉，绝不积压补发
+        before = len(self._stash)
+        self._stash = [item for item in self._stash if item.expires_at_ms > now_ms]
+        expired_dropped = len(self._stash) != before
+
+        if not self._stash:
+            if expired_dropped:
+                self.save()
+            return []
+
+        # 2. 全局护栏：日上限、深夜免打扰、播中避让、自身密集聊天避让
+        if self._settings.daily_limit <= 0 or self._daily_count >= self._settings.daily_limit:
+            if expired_dropped:
+                self.save()
+            return []
+        if self._is_quiet_hours(now_ms):
+            if expired_dropped:
+                self.save()
+            return []
+        if self._settings.skip_when_live and _has_active_live_session(active_sessions, now_ms=now_ms):
+            if expired_dropped:
+                self.save()
+            return []
+        if self._is_self_chat_busy(now_ms):
+            if expired_dropped:
+                self.save()
+            return []
+
+        allowed_groups = list(self._settings.allowed_group_ids)
+        if not allowed_groups:
+            if expired_dropped:
+                self.save()
+            return []
+
+        # 3. 逐条检查已过随机延迟的候选素材；单轮最多触发 1 条，避免一口气连发两条
+        dispatched: List[Tuple[int, str]] = []
+        remaining: List[StashedBoardShare] = []
+        sent_this_tick = False
+
+        for share in self._stash:
+            if sent_this_tick or share.ready_at_ms > now_ms:
+                remaining.append(share)
+                continue
+
+            best_choice: Optional[Tuple[float, str, str, List[str]]] = None
+            for gid in allowed_groups:
+                scored = self._score_group_for_share(gid, share, now_ms=now_ms)
+                if scored is None:
+                    continue
+                score, mode, topics = scored
+                if best_choice is None or score > best_choice[0]:
+                    best_choice = (score, gid, mode, topics)
+
+            if best_choice is None:
+                # 所有候选群此刻都在忙/冷却/锁定 -> 继续留在口袋暂缓等待合适氛围
+                remaining.append(share)
+                continue
+
+            _, chosen_gid, mode, group_topics = best_choice
+            stream_id = await self._resolve_group_to_stream(chosen_gid)
+            if not stream_id:
+                remaining.append(share)
+                continue
+
+            prompt = self._build_proactive_prompt(share, mode=mode, group_topics=group_topics)
+            try:
+                res = await self._ctx.maisaka.proactive.trigger(
+                    stream_id,
+                    prompt,
+                    reason="maigo_board_share",
+                    priority="低",
+                    metadata={
+                        "source": "maigo_board",
+                        "board_message_id": share.message_id,
+                        "source_branch": share.source_branch,
+                        "mode": mode,
+                        "urls": [lk["url"] for lk in share.links],
+                    },
+                )
+            except Exception as exc:
+                self._logger.error(f"触发主动分享失败（msg=#{share.message_id}, group={chosen_gid}）: {exc}")
+                remaining.append(share)
+                continue
+
+            if isinstance(res, dict) and res.get("success") is True:
+                st = self._group_state(chosen_gid)
+                st.last_shared_ms = now_ms
+                st.unanswered_shares += 1
+                self._daily_count += 1
+                sent_this_tick = True
+                dispatched.append((share.message_id, chosen_gid))
+                self._logger.info(
+                    f"已按 {mode} 氛围向群 {chosen_gid} 触发主动分享（board_msg=#{share.message_id}, 今日第 {self._daily_count} 条）"
+                )
+            else:
+                self._logger.warning(f"主动分享未被宿主受理（board_msg=#{share.message_id}, group={chosen_gid}）: {res}")
+                remaining.append(share)
+
+        self._stash = remaining
+        if dispatched or expired_dropped:
+            self.save()
+        return dispatched
+
+    @property
+    def stash_size(self) -> int:
+        return len(self._stash)
+
+    def confident_topics_of(self, group_id: str) -> Tuple[str, ...]:
+        """返回指定群当前的高置信度活跃话题列表（用于观测与单测）。"""
+        st = self._groups.get(group_id)
+        return tuple(st.confident_topics) if st is not None else ()
