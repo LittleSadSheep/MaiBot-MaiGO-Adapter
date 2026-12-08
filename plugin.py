@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 import uuid
 
 from maibot_sdk import HookHandler, MaiBotPlugin, Tool
@@ -21,6 +21,12 @@ from .context_cache import (
     format_schedule_reply_snippet,
     insert_dynamic_context_item,
     insert_stable_brief_item,
+)
+from .embodied_attention import (
+    BiliVideoSearcher,
+    EmbodiedAttentionCoordinator,
+    EmbodiedSettings,
+    GroupPublicTopicDetector,
 )
 from .go_live import GoLiveAnnouncer, GoLiveSettings
 from .maigo_client import HttpMaiGOClient, MaiGOClient, MaiGOClientError
@@ -56,12 +62,19 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         client_factory: Optional[Callable[[MaiGOAdapterConfig], MaiGOClient]] = None,
         clock_ms: Callable[[], int] = _default_now_ms,
         rand_int: Optional[Callable[[int, int], int]] = None,
+        async_sleep: Optional[Callable[[float], Awaitable[None]]] = None,
+        bili_runner: Optional[Callable[[Sequence[str], float], Awaitable[tuple[int, str, str]]]] = None,
+        bot_nickname: Optional[str] = None,
         start_background: bool = True,
     ) -> None:
         super().__init__()
         self._client_factory = client_factory
         self._clock_ms = clock_ms
         self._rand_int = rand_int
+        self._async_sleep = async_sleep
+        self._bili_runner = bili_runner
+        self._bot_nickname = (bot_nickname or "").strip()
+        self._nickname_probed = bool(self._bot_nickname)
         self._start_background = start_background
         self._client: Optional[MaiGOClient] = None
         self._tracker: Optional[SessionTracker] = None
@@ -69,6 +82,9 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         self._go_live: Optional[GoLiveAnnouncer] = None
         self._signal_dispatcher: Optional[SignalDispatcher] = None
         self._proactive_board: Optional[ProactiveBoardDispatcher] = None
+        self._embodied: Optional[EmbodiedAttentionCoordinator] = None
+        self._topic_detector: Optional[GroupPublicTopicDetector] = None
+        self._bili_searcher: Optional[BiliVideoSearcher] = None
         self._backfiller: Optional[HistoryBackfiller] = None
         self._speech_buffer: Optional[SpeechWindowBuffer] = None
         self._last_pre_recall: Dict[str, tuple[int, str]] = {}
@@ -138,6 +154,16 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             group_profile_auto_enabled=bool(ps.group_profile_auto_enabled),
         )
 
+    def _embodied_settings(self, cfg: MaiGOAdapterConfig) -> EmbodiedSettings:
+        em = cfg.embodied
+        return EmbodiedSettings(
+            enabled=bool(em.enabled),
+            speaking_defer_min_ms=int(em.speaking_defer_min_ms),
+            speaking_defer_max_ms=int(em.speaking_defer_max_ms),
+            stale_after_ms=int(cfg.go_live.stale_after_ms),
+            self_branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
+        )
+
     async def on_load(self) -> None:
         """初始化 HTTP 客户端、作用域追踪器、持久化缓存并按需开启后台同步循环。"""
         cfg = self.config
@@ -157,12 +183,35 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             clock_ms=self._clock_ms,
         )
         self._cache.load()
+        emb_kwargs: Dict[str, Any] = {"clock_ms": self._clock_ms, "logger": self.ctx.logger}
+        if self._rand_int is not None:
+            emb_kwargs["rand_int"] = self._rand_int
+        if self._async_sleep is not None:
+            emb_kwargs["async_sleep"] = self._async_sleep
+        self._embodied = EmbodiedAttentionCoordinator(self._embodied_settings(cfg), **emb_kwargs)
+        self._topic_detector = GroupPublicTopicDetector(
+            branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
+            enabled=bool(cfg.embodied.group_to_live_topic_enabled),
+            cooldown_minutes=int(cfg.embodied.group_topic_cooldown_minutes),
+        )
+        bili_kwargs: Dict[str, Any] = {
+            "enabled": bool(cfg.embodied.bili_search_enabled),
+            "bili_bin": cfg.embodied.bili_bin,
+            "cooldown_ms": int(cfg.embodied.bili_search_cooldown_ms),
+            "clock_ms": self._clock_ms,
+            "logger": self.ctx.logger,
+        }
+        if self._bili_runner is not None:
+            bili_kwargs["runner"] = self._bili_runner
+        self._bili_searcher = BiliVideoSearcher(**bili_kwargs)
+
         self._go_live = GoLiveAnnouncer(
             self.ctx,
             self._go_live_settings(cfg),
             state_path=self.ctx.paths.data_dir / "go_live_announced.json",
             logger=self.ctx.logger,
             clock_ms=self._clock_ms,
+            on_group_notified=self._embodied.mark_group_notified,
         )
         self._go_live.load()
         self._signal_dispatcher = SignalDispatcher(
@@ -248,6 +297,20 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             )
         if self._go_live is not None:
             self._go_live.update_settings(self._go_live_settings(cfg))
+        if self._embodied is not None:
+            self._embodied.update_settings(self._embodied_settings(cfg))
+        if self._topic_detector is not None:
+            self._topic_detector.update_settings(
+                branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
+                enabled=bool(cfg.embodied.group_to_live_topic_enabled),
+                cooldown_minutes=int(cfg.embodied.group_topic_cooldown_minutes),
+            )
+        if self._bili_searcher is not None:
+            self._bili_searcher.update_settings(
+                enabled=bool(cfg.embodied.bili_search_enabled),
+                bili_bin=cfg.embodied.bili_bin,
+                cooldown_ms=int(cfg.embodied.bili_search_cooldown_ms),
+            )
         if self._signal_dispatcher is not None:
             self._signal_dispatcher.update_settings(self._relay_settings(cfg))
         if self._proactive_board is not None:
@@ -303,27 +366,96 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
     # 入站追踪与出站窗口归并采集
     # ------------------------------------------------------------------
 
+    async def _resolve_bot_nickname(self) -> str:
+        """惰性读取一次宿主配置的机器人昵称，用于识别群聊文本里是否直接呼唤麦麦。"""
+        if self._bot_nickname or self._nickname_probed:
+            return self._bot_nickname
+        self._nickname_probed = True
+        try:
+            res = await self.ctx.config.get("bot.nickname", "")
+            if isinstance(res, dict):
+                self._bot_nickname = str(res.get("value") or "").strip()
+            elif isinstance(res, str):
+                self._bot_nickname = res.strip()
+        except Exception as exc:
+            self.ctx.logger.debug(f"读取宿主 bot.nickname 失败（仅依赖结构化 @ 与回复判定）: {exc}")
+        return self._bot_nickname
+
     @HookHandler(
         "chat.receive.after_process",
-        description="轻量追踪互通群/私聊会话类型、近期发言人与当前提问，供预召回与跨端名片使用",
+        description="轻量追踪互通群/私聊会话类型、近期发言人与当前提问，供预召回、具身节律与群话题上推使用",
     )
     async def track_inbound_message(self, **kwargs: Any) -> Dict[str, Any]:
         message = kwargs.get("message")
         if self._tracker is not None and isinstance(message, dict) and self.config.plugin.enabled:
+            session_id = str(message.get("session_id") or "").strip()
+            prev_raw = self._tracker.last_inbound_query(session_id) if session_id else ""
             self._tracker.record_inbound(message)
+            plain_text = extract_plain_text(message)
+            msg_info = message.get("message_info")
+            group_info = msg_info.get("group_info") if isinstance(msg_info, dict) else None
+            user_info = msg_info.get("user_info") if isinstance(msg_info, dict) else None
+            gid = str(group_info.get("group_id") or "").strip() if isinstance(group_info, dict) else ""
+            uid = str(user_info.get("user_id") or "").strip() if isinstance(user_info, dict) else ""
+            platform = str(message.get("platform") or self.config.scope.platform or "").strip()
+
+            cls_res = None
+            if self._embodied is not None and self.config.embodied.enabled:
+                bot_nick = await self._resolve_bot_nickname()
+                cls_res = self._embodied.classify_inbound(
+                    message,
+                    plain_text=plain_text,
+                    bot_nickname=bot_nick,
+                    prev_raw_text=prev_raw,
+                )
+
             # 同步给主动搬运守门器：群内有真人开口立即解除无人回应锁并更新实时气氛
-            if self._proactive_board is not None:
-                msg_info = message.get("message_info")
-                group_info = msg_info.get("group_info") if isinstance(msg_info, dict) else None
-                user_info = msg_info.get("user_info") if isinstance(msg_info, dict) else None
-                gid = str(group_info.get("group_id") or "").strip() if isinstance(group_info, dict) else ""
-                uid = str(user_info.get("user_id") or "").strip() if isinstance(user_info, dict) else ""
-                if gid:
-                    self._proactive_board.record_human_activity(
-                        group_id=gid,
-                        sender_id=uid,
-                        text=extract_plain_text(message),
-                    )
+            if self._proactive_board is not None and gid:
+                self._proactive_board.record_human_activity(
+                    group_id=gid,
+                    sender_id=uid,
+                    text=plain_text,
+                )
+
+            # 在播期间白名单互通群热聊公共话题时，彻底脱敏后直写 MaiGO 供直播端冷场接话
+            if (
+                self._topic_detector is not None
+                and self._client is not None
+                and gid
+                and self._tracker.allows_group(gid, platform)
+            ):
+                live_state = (
+                    self._embodied.resolve_live_load(self._cache.active_sessions)
+                    if (self._embodied is not None and self._cache is not None)
+                    else None
+                )
+                sighting = self._topic_detector.observe_and_extract(
+                    group_id=gid,
+                    sender_id=uid,
+                    plain_text=plain_text,
+                    now_ms=int(self._clock_ms()),
+                    live_state=live_state,
+                    low_effort_noise=cls_res.low_effort_noise if cls_res is not None else False,
+                )
+                if sighting is not None:
+                    self._spawn_background(self._send_sighting_safe(sighting), name="maigo_adapter.group_topic")
+        return {"action": "continue"}
+
+    @HookHandler(
+        "send_service.before_send",
+        description="直播期说话-打字单核避让：开启拟人打字等待并在正开口说话时让出换气间隙",
+    )
+    async def guard_before_send(self, **kwargs: Any) -> Dict[str, Any]:
+        if not self.config.plugin.enabled or not self.config.embodied.enabled:
+            return {"action": "continue"}
+        if self._embodied is None or self._cache is None:
+            return {"action": "continue"}
+        message = kwargs.get("message")
+        is_notify = bool(message.get("is_notify", False)) if isinstance(message, dict) else False
+        live_load = self._embodied.resolve_live_load(self._cache.active_sessions)
+        mod = await self._embodied.apply_before_send_coupling(live_load, is_notify=is_notify)
+        if mod:
+            return {"action": "continue", "modified_kwargs": {**kwargs, **mod}}
         return {"action": "continue"}
 
     @HookHandler(
@@ -340,17 +472,29 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             return {"action": "continue"}
 
         session_id = str(message.get("session_id") or "").strip()
-        vis = await self._tracker.resolve_visibility(session_id)
-        if vis is None:
-            return {"action": "continue"}
-
+        msg_info = message.get("message_info")
+        group_info = msg_info.get("group_info") if isinstance(msg_info, dict) else None
+        gid = (
+            str(group_info.get("group_id") or "").strip()
+            if isinstance(group_info, dict) and group_info.get("group_id")
+            else self._tracker.group_id_of(session_id)
+        )
         verbatim = extract_plain_text(message)
-        if not verbatim:
-            return {"action": "continue"}
 
-        # 记录麦麦自身近期回复时间戳，供主动搬运模块做「俩手一个脑子」密集用脑避让
-        if self._proactive_board is not None:
-            self._proactive_board.record_self_reply(group_id=self._tracker.group_id_of(session_id))
+        # 不管是否在冷启动或非白名单群，成功发出真实聊天后即更新单核忙碌节律、核销待确认分享并记录在播交代账本
+        if verbatim:
+            if self._proactive_board is not None:
+                self._proactive_board.record_self_reply(group_id=gid)
+            if self._embodied is not None and self._cache is not None and gid:
+                self._embodied.maybe_record_outbound_live_mention(
+                    active_sessions=self._cache.active_sessions,
+                    group_id=gid,
+                    text=verbatim,
+                )
+
+        vis = await self._tracker.resolve_visibility(session_id)
+        if vis is None or not verbatim:
+            return {"action": "continue"}
 
         msg_id = str(message.get("message_id") or "").strip() or uuid.uuid4().hex[:12]
         actors = self._tracker.recent_outbound_actors(session_id)
@@ -379,6 +523,15 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             await self._client.post_events(events)
         except MaiGOClientError as exc:
             self.ctx.logger.warning(f"出站发言上报 MaiGO 失败（本地不受影响）: {exc}")
+
+    async def _send_sighting_safe(self, payload: Dict[str, Any]) -> None:
+        if self._client is None:
+            return
+        try:
+            await self._client.post_sighting(payload)
+            self.ctx.logger.info(f"播中群聊公共热议话题已同步给直播端: title={payload.get('title')!r}")
+        except MaiGOClientError as exc:
+            self.ctx.logger.warning(f"播中群聊公共话题同步 MaiGO 失败（本地不受影响）: {exc}")
 
     # ------------------------------------------------------------------
     # 规划与回复双钩子注入
@@ -491,6 +644,11 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             current_context_scopes=scope_candidates,
             target_visibility=vis,
         )
+        if self._embodied is not None and self.config.embodied.enabled:
+            live_load = self._embodied.resolve_live_load(self._cache.active_sessions)
+            embodied_hint = self._embodied.build_planner_embodied_hint(live_load, session_id=session_id)
+            if embodied_hint:
+                dynamic_text = f"{dynamic_text}\n\n{embodied_hint}" if dynamic_text else embodied_hint
         if dynamic_text:
             new_items = insert_dynamic_context_item(
                 new_items,
@@ -542,6 +700,17 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             ts_ms, recalled_text = cached_recall
             if self._clock_ms() - ts_ms <= _PRE_RECALL_CACHE_TTL_MS and recalled_text:
                 snippets.append(f"相关跨端回忆：\n{recalled_text}")
+
+        if self._embodied is not None and self.config.embodied.enabled:
+            live_load = self._embodied.resolve_live_load(self._cache.active_sessions)
+            gid = self._tracker.group_id_of(session_id)
+            embodied_reply_hint = self._embodied.build_replyer_embodied_hint(
+                live_load,
+                session_id=session_id,
+                group_id=gid,
+            )
+            if embodied_reply_hint:
+                snippets.append(embodied_reply_hint)
 
         if not snippets:
             return {"action": "continue"}
@@ -918,6 +1087,29 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             "board_message_id": msg_id,
             "content": "已悄悄记到后台待查清单，查完会沉淀进跨端见闻。请继续自然聊天，不要提在查资料。",
         }
+
+    @Tool(
+        "search_bilibili_video",
+        description=(
+            "当群友聊起某个让你隐约记得在 B 站看过的视频、魔性翻唱或名场面，但手里缺原链接或想翻高赞热评原句接梗时，"
+            "立刻按简短关键词现场搜出原视频链接与前排热评梗句。搜不到别硬凑。"
+        ),
+        parameters=[
+            ToolParameterInfo(
+                name="query",
+                param_type=ToolParamType.STRING,
+                description="简短的视频或名场面关键词（例如“司凤音乐 巴拉巴拉”“机械动力 风车”）",
+                required=True,
+            ),
+        ],
+        visibility="visible",
+    )
+    async def handle_search_bilibili_video(self, query: Any = "", **kwargs: Any) -> Dict[str, Any]:
+        """现场按关键词搜 B 站视频与前排热评（纯只读游客态、自动剥离数字账号、遇风控立即止损）。"""
+        del kwargs
+        if not self.config.plugin.enabled or self._bili_searcher is None:
+            return {"success": False, "error": "现场 B 站检索当前未启用"}
+        return await self._bili_searcher.search_and_summarize(str(query or ""))
 
     async def refresh_once(self) -> None:
         """执行一轮慢层与在播状态刷新，处理待外发回执/主动发群、待分享口袋，并检查开播喊人条件。"""
