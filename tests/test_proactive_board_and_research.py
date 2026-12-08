@@ -202,6 +202,8 @@ async def test_stash_random_delay_topic_match_cold_group_and_single_target() -> 
         assert url in call["intent"]
         assert "不要发封面图" in call["intent"]
         assert "直接跳过什么都不发" in call["intent"]
+        assert "名场面原句" in call["intent"]
+        assert "跨梗" in call["intent"]
         assert plugin._proactive_board.stash_size == 0
 
         # 3. 再来一条与两群当前话题都无关的分享 -> 群 10001 刚在 1 分钟前说过话（热闹避让）暂缓
