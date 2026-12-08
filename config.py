@@ -168,6 +168,104 @@ class BackfillConfig(PluginConfigBase):
     db_path: str = Field(default="", description="显式指定 MaiBot.db 路径；留空自动向上定位")
 
 
+class ProactiveShareConfig(PluginConfigBase):
+    """真人感主动搬运与择群分享配置（带待分享口袋、动态气氛守门与多道护栏）。"""
+
+    __ui_label__ = "主动搬运与分享"
+
+    enabled: bool = Field(default=True, description="是否接收跨端留言板中的精选分享并按真人气氛择群主动发声")
+    allowed_group_ids: List[str] = Field(
+        default_factory=list,
+        description="允许主动分享链接的群号列表；留空时跟随 scope.group_ids（单条分享每次最多只发往其中 1 个群）",
+    )
+    stash_ttl_minutes: int = Field(
+        default=300,
+        ge=30,
+        le=1_440,
+        description="待分享口袋保质期（分钟，默认 300 即 5 小时）；超时仍未等到合适群氛围则自然忘掉不再硬发",
+    )
+    quiet_start_hour: int = Field(
+        default=1,
+        ge=0,
+        le=23,
+        description="深夜免打扰起始小时（本地时区，含该整点；与结束小时相等表示不启用）",
+    )
+    quiet_end_hour: int = Field(
+        default=9,
+        ge=0,
+        le=23,
+        description="深夜免打扰结束小时（本地时区，不含该整点；例如 1~9 表示 01:00-08:59 静默）",
+    )
+    timezone_offset_hours: int = Field(default=8, ge=-12, le=14, description="判定作息与日上限的本地时区偏移（小时）")
+    group_cooldown_minutes: int = Field(
+        default=180,
+        ge=0,
+        le=1_440,
+        description="同一群两次主动搬运分享之间的最小冷却间隔（分钟，默认 3 小时）",
+    )
+    daily_limit: int = Field(
+        default=3,
+        ge=0,
+        le=20,
+        description="全局每日主动搬运分享上限（条）；设为 0 表示只收纳不主动发群",
+    )
+    min_delay_seconds: int = Field(
+        default=45,
+        ge=0,
+        le=600,
+        description="收到跨端分享后随机延迟下限（秒），避免刚发帖就秒转显得像爬虫",
+    )
+    max_delay_seconds: int = Field(
+        default=150,
+        ge=0,
+        le=1_800,
+        description="收到跨端分享后随机延迟上限（秒）",
+    )
+    busy_chat_window_seconds: int = Field(
+        default=180,
+        ge=0,
+        le=1_800,
+        description="群内刚有无关热聊时的暂缓窗口（秒，默认 3 分钟内若大家在聊别的事则暂缓不打断）",
+    )
+    self_busy_window_seconds: int = Field(
+        default=120,
+        ge=0,
+        le=1_800,
+        description="麦麦自身刚连续密集回复时的单线程避让窗口（秒，默认 2 分钟内连回多条则暂缓）",
+    )
+    cold_group_min_idle_minutes: int = Field(
+        default=15,
+        ge=0,
+        le=720,
+        description="冷群暖场所需的最小安静时长（分钟，默认 15 分钟）",
+    )
+    skip_when_live: bool = Field(
+        default=True,
+        description="检测到 MaiGO 存在健康在播场次时是否暂缓刷手机搬运分享（单线程心智门控）",
+    )
+    unanswered_lock_limit: int = Field(
+        default=1,
+        ge=1,
+        le=5,
+        description="同一群连续几次主动分享无人回应后锁定该群，直到群里有真人开口才解锁（防唱独角戏）",
+    )
+    group_profile_auto_enabled: bool = Field(
+        default=True,
+        description="是否低频从群聊中自动提炼高置信度活跃话题（宁缺毋滥，低置信度或疑似反串一律留空）",
+    )
+
+
+class ResearchConfig(PluginConfigBase):
+    """群聊遇到未知新梗或新概念时静默委托后台查证的配置。"""
+
+    __ui_label__ = "后台静默查梗"
+
+    enabled: bool = Field(default=True, description="是否允许麦麦调用 lookup_unknown_topic 静默记给后台去查新梗或新知识")
+    target_branch: str = Field(default="hermes_research", description="接收静默查证留言的 MaiGO 后台分身分支标识")
+    cooldown_ms: int = Field(default=120_000, ge=0, description="两次静默查证派单之间的最小冷却间隔（毫秒）")
+    dedup_window_ms: int = Field(default=21_600_000, ge=0, description="同一查询词在此窗口内不重复派单（毫秒，默认 6 小时）")
+
+
 class MaiGOAdapterConfig(PluginConfigBase):
     """MaiBot-MaiGO-Adapter 顶层配置根。"""
 
@@ -179,3 +277,5 @@ class MaiGOAdapterConfig(PluginConfigBase):
     go_live: GoLiveNotifyConfig = Field(default_factory=GoLiveNotifyConfig)
     relay: RelayConfig = Field(default_factory=RelayConfig)
     backfill: BackfillConfig = Field(default_factory=BackfillConfig)
+    proactive_share: ProactiveShareConfig = Field(default_factory=ProactiveShareConfig)
+    research: ResearchConfig = Field(default_factory=ResearchConfig)

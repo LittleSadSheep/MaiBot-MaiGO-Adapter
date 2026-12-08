@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from typing import Any, Callable, Dict, List, Optional
 import uuid
@@ -23,6 +24,7 @@ from .context_cache import (
 )
 from .go_live import GoLiveAnnouncer, GoLiveSettings
 from .maigo_client import HttpMaiGOClient, MaiGOClient, MaiGOClientError
+from .proactive_board import ProactiveBoardDispatcher, ProactiveShareSettings
 from .signal_dispatcher import SignalDispatcher, SignalDispatchSettings
 from .speech_buffer import SpeechWindowBuffer, is_pre_recall_candidate_query
 
@@ -53,21 +55,26 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         *,
         client_factory: Optional[Callable[[MaiGOAdapterConfig], MaiGOClient]] = None,
         clock_ms: Callable[[], int] = _default_now_ms,
+        rand_int: Optional[Callable[[int, int], int]] = None,
         start_background: bool = True,
     ) -> None:
         super().__init__()
         self._client_factory = client_factory
         self._clock_ms = clock_ms
+        self._rand_int = rand_int
         self._start_background = start_background
         self._client: Optional[MaiGOClient] = None
         self._tracker: Optional[SessionTracker] = None
         self._cache: Optional[ContextCacheStore] = None
         self._go_live: Optional[GoLiveAnnouncer] = None
         self._signal_dispatcher: Optional[SignalDispatcher] = None
+        self._proactive_board: Optional[ProactiveBoardDispatcher] = None
         self._backfiller: Optional[HistoryBackfiller] = None
         self._speech_buffer: Optional[SpeechWindowBuffer] = None
         self._last_pre_recall: Dict[str, tuple[int, str]] = {}
         self._pre_recall_dedup: Dict[str, tuple[str, int, str, str]] = {}
+        self._last_research_ms: int = -10**9
+        self._recent_research_queries: Dict[str, int] = {}
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._sse_task: Optional[asyncio.Task[None]] = None
         self._backfill_task: Optional[asyncio.Task[int]] = None
@@ -106,6 +113,31 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             allow_private=cfg.relay.allow_private,
         )
 
+    def _proactive_share_settings(self, cfg: MaiGOAdapterConfig) -> ProactiveShareSettings:
+        ps = cfg.proactive_share
+        raw_groups = ps.allowed_group_ids or cfg.scope.group_ids
+        allowed = tuple(dict.fromkeys(item.strip() for item in raw_groups if item.strip()))
+        return ProactiveShareSettings(
+            enabled=ps.enabled,
+            platform=cfg.scope.platform.strip() or "qq",
+            self_branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
+            allowed_group_ids=allowed,
+            stash_ttl_ms=max(1, int(ps.stash_ttl_minutes)) * 60_000,
+            quiet_start_hour=int(ps.quiet_start_hour),
+            quiet_end_hour=int(ps.quiet_end_hour),
+            timezone_offset_hours=int(ps.timezone_offset_hours),
+            group_cooldown_ms=max(0, int(ps.group_cooldown_minutes)) * 60_000,
+            daily_limit=max(0, int(ps.daily_limit)),
+            min_delay_ms=max(0, int(ps.min_delay_seconds)) * 1_000,
+            max_delay_ms=max(0, int(ps.max_delay_seconds)) * 1_000,
+            busy_chat_window_ms=max(0, int(ps.busy_chat_window_seconds)) * 1_000,
+            self_busy_window_ms=max(0, int(ps.self_busy_window_seconds)) * 1_000,
+            cold_group_min_idle_ms=max(0, int(ps.cold_group_min_idle_minutes)) * 60_000,
+            skip_when_live=bool(ps.skip_when_live),
+            unanswered_lock_limit=max(1, int(ps.unanswered_lock_limit)),
+            group_profile_auto_enabled=bool(ps.group_profile_auto_enabled),
+        )
+
     async def on_load(self) -> None:
         """初始化 HTTP 客户端、作用域追踪器、持久化缓存并按需开启后台同步循环。"""
         cfg = self.config
@@ -141,6 +173,20 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             logger=self.ctx.logger,
         )
         self._signal_dispatcher.load()
+        pb_kwargs: Dict[str, Any] = {
+            "state_path": self.ctx.paths.data_dir / "proactive_board_state.json",
+            "logger": self.ctx.logger,
+            "clock_ms": self._clock_ms,
+        }
+        if self._rand_int is not None:
+            pb_kwargs["rand_int"] = self._rand_int
+        self._proactive_board = ProactiveBoardDispatcher(
+            self.ctx,
+            self._tracker,
+            self._proactive_share_settings(cfg),
+            **pb_kwargs,
+        )
+        self._proactive_board.load()
         self._backfiller = HistoryBackfiller(
             data_dir=self.ctx.paths.data_dir,
             client=self._client,
@@ -167,7 +213,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         )
         if self._start_background and cfg.plugin.enabled and cfg.server.url.strip():
             self._poll_task = asyncio.create_task(self._poll_loop(), name="maigo_adapter.poll")
-            if cfg.relay.enabled and cfg.relay.sse_enabled:
+            if (cfg.relay.enabled or cfg.proactive_share.enabled) and cfg.relay.sse_enabled:
                 self._sse_task = asyncio.create_task(self._sse_loop(), name="maigo_adapter.sse")
 
     async def on_unload(self) -> None:
@@ -204,6 +250,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             self._go_live.update_settings(self._go_live_settings(cfg))
         if self._signal_dispatcher is not None:
             self._signal_dispatcher.update_settings(self._relay_settings(cfg))
+        if self._proactive_board is not None:
+            self._proactive_board.update_settings(self._proactive_share_settings(cfg))
         if self._client is not None:
             await self._client.close()
         self._client = self._build_client(cfg)
@@ -263,6 +311,19 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         message = kwargs.get("message")
         if self._tracker is not None and isinstance(message, dict) and self.config.plugin.enabled:
             self._tracker.record_inbound(message)
+            # 同步给主动搬运守门器：群内有真人开口立即解除无人回应锁并更新实时气氛
+            if self._proactive_board is not None:
+                msg_info = message.get("message_info")
+                group_info = msg_info.get("group_info") if isinstance(msg_info, dict) else None
+                user_info = msg_info.get("user_info") if isinstance(msg_info, dict) else None
+                gid = str(group_info.get("group_id") or "").strip() if isinstance(group_info, dict) else ""
+                uid = str(user_info.get("user_id") or "").strip() if isinstance(user_info, dict) else ""
+                if gid:
+                    self._proactive_board.record_human_activity(
+                        group_id=gid,
+                        sender_id=uid,
+                        text=extract_plain_text(message),
+                    )
         return {"action": "continue"}
 
     @HookHandler(
@@ -286,6 +347,10 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         verbatim = extract_plain_text(message)
         if not verbatim:
             return {"action": "continue"}
+
+        # 记录麦麦自身近期回复时间戳，供主动搬运模块做「俩手一个脑子」密集用脑避让
+        if self._proactive_board is not None:
+            self._proactive_board.record_self_reply(group_id=self._tracker.group_id_of(session_id))
 
         msg_id = str(message.get("message_id") or "").strip() or uuid.uuid4().hex[:12]
         actors = self._tracker.recent_outbound_actors(session_id)
@@ -762,8 +827,100 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             }
         return {"success": True, "live": False, "content": str(res.get("message") or "当前没有进行中的直播。")}
 
+    @Tool(
+        "lookup_unknown_topic",
+        description=(
+            "当你在群聊中多次看到不认识的新热梗、奇怪固定句式或让你好奇的新技术/新事物时，"
+            "悄悄把查询线索交给后台研究分身去查出处与用法（查完会静默沉淀进 MaiGO 见闻库，下次聊起就能自然接上）。"
+            "调用后请照常继续当前聊天，不要打断话题，也不要向群友宣称你在后台查资料。"
+        ),
+        parameters=[
+            ToolParameterInfo(
+                name="query",
+                param_type=ToolParamType.STRING,
+                description="想弄明白的梗、固定句式或新概念（简短明确，如“司凤音乐是什么梗”或“MFlashKV”）",
+                required=True,
+            ),
+            ToolParameterInfo(
+                name="context_hint",
+                param_type=ToolParamType.STRING,
+                description="简短语境提示（例如“群里好几个人在刷这个句式”），切勿填入任何数字账号或私聊隐私",
+                required=False,
+            ),
+        ],
+        visibility="visible",
+    )
+    async def handle_lookup_unknown_topic(
+        self,
+        query: Any = "",
+        context_hint: Any = "",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """将群聊里遇到的未知新梗或求知线索以留言形式静默派给后台研究分身。"""
+        del kwargs
+        if not self.config.plugin.enabled or not self.config.research.enabled or self._client is None:
+            return {"success": False, "error": "后台静默查梗未启用"}
+        clean_query = " ".join(str(query or "").split()).strip()[:80]
+        if len(clean_query) < 2:
+            return {"success": False, "error": "请给出至少 2 个字的查询词或梗句式"}
+        clean_hint = " ".join(str(context_hint or "").split()).strip()[:120]
+
+        now_ms = int(self._clock_ms())
+        dedup_key = clean_query.lower()
+        dedup_win = max(0, int(self.config.research.dedup_window_ms))
+        last_same = self._recent_research_queries.get(dedup_key)
+        if last_same is not None and dedup_win > 0 and now_ms - last_same < dedup_win:
+            return {
+                "success": True,
+                "deduplicated": True,
+                "content": "这个词不久前已经悄悄记给后台查过啦，先照常聊就行，不用重复派单。",
+            }
+
+        cd_ms = max(0, int(self.config.research.cooldown_ms))
+        if cd_ms > 0 and now_ms - self._last_research_ms < cd_ms:
+            return {
+                "success": True,
+                "throttled": True,
+                "content": "刚记过一条待查线索，稍后再记新的，现在先照常聊天即可。",
+            }
+
+        target_branch = (self.config.research.target_branch or "hermes_research").strip().lower()
+        branch_id = (self.config.server.branch_id or "maibot").strip().lower()
+        digest = hashlib.sha1(dedup_key.encode("utf-8")).hexdigest()[:10]
+        bucket = now_ms // max(dedup_win, 60_000)
+        payload = {
+            "idempotency_key": f"research:{digest}:{bucket}",
+            "branch_id": branch_id,
+            "to": [target_branch],
+            "kind": "browsed",
+            "visibility": "group",
+            "summary": f"后台查证：{clean_query}",
+            "reaction": clean_hint or "群聊里遇到不太熟的新梗或新概念，回头查清出处、句式模板与雷点写进见闻库即可。",
+        }
+        try:
+            res = await self._client.post_board(payload)
+        except MaiGOClientError as exc:
+            self.ctx.logger.warning(f"静默查梗派单到 MaiGO 失败: {exc}")
+            return {"success": False, "error": f"后台暂不可用，照常聊天即可（{exc}）"}
+
+        self._last_research_ms = now_ms
+        self._recent_research_queries[dedup_key] = now_ms
+        # 清理过期去重键，避免字典长期增长
+        if dedup_win > 0 and len(self._recent_research_queries) > 64:
+            self._recent_research_queries = {
+                k: ts for k, ts in self._recent_research_queries.items() if now_ms - ts < dedup_win
+            }
+        msg_obj = res.get("message") if isinstance(res.get("message"), dict) else {}
+        msg_id = msg_obj.get("id") or res.get("message_id")
+        self.ctx.logger.info(f"lookup_unknown_topic 已静默派单给 {target_branch}（board_msg=#{msg_id}, query={clean_query!r}）")
+        return {
+            "success": True,
+            "board_message_id": msg_id,
+            "content": "已悄悄记到后台待查清单，查完会沉淀进跨端见闻。请继续自然聊天，不要提在查资料。",
+        }
+
     async def refresh_once(self) -> None:
-        """执行一轮慢层与在播状态刷新，处理待外发回执/主动发群，并检查开播喊人条件。"""
+        """执行一轮慢层与在播状态刷新，处理待外发回执/主动发群、待分享口袋，并检查开播喊人条件。"""
         if not self.config.plugin.enabled or self._client is None or self._cache is None:
             return
         if not self.config.server.url.strip():
@@ -794,6 +951,10 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 for sig in raw.get("pending_outbound_signals") or ():
                     if isinstance(sig, dict) and sig.get("id"):
                         merged_outbound[int(sig["id"])] = dict(sig)
+                if self._proactive_board is not None and vis != "private":
+                    board_msgs = raw.get("board_messages") or ()
+                    if board_msgs:
+                        self._proactive_board.ingest_board_messages(board_msgs, visibility=vis)
             except MaiGOClientError as exc:
                 self.ctx.logger.warning(f"后台刷新 MaiGO {vis} 上下文缓存失败（保留本地缓存）: {exc}")
         if any_succeeded:
@@ -802,16 +963,22 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         if self._signal_dispatcher is not None and merged_outbound:
             ordered = [merged_outbound[k] for k in sorted(merged_outbound.keys())]
             await self._signal_dispatcher.dispatch_signals(ordered, client=self._client)
+        if self._proactive_board is not None:
+            await self._proactive_board.tick(active_sessions=self._cache.active_sessions)
         if self._go_live is not None:
             await self._go_live.observe_and_tick(self._cache.active_sessions)
 
     async def _sse_loop(self) -> None:
-        """后台订阅 MaiGO SSE 通知流，收到完成回执或直播主动发群帧时秒级触发刷新。"""
+        """后台订阅 MaiGO SSE 通知流，收到完成回执、直播冒泡或跨端留言板帧时秒级触发刷新。"""
         backoff_s = 2.0
         while True:
             client = self._client
             stream_fn = getattr(client, "stream_notifications", None) if client is not None else None
-            if not self.config.plugin.enabled or not self.config.relay.enabled or not callable(stream_fn):
+            if (
+                not self.config.plugin.enabled
+                or (not self.config.relay.enabled and not self.config.proactive_share.enabled)
+                or not callable(stream_fn)
+            ):
                 await asyncio.sleep(5.0)
                 continue
             try:
@@ -821,7 +988,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                         event_name == "session_signal" and str(data.get("direction") or "") == "from_live"
                     ):
                         await self.refresh_once()
-                    elif event_name == "presence_updated":
+                    elif event_name in ("presence_updated", "board_message"):
                         await self.refresh_once()
             except asyncio.CancelledError:
                 return

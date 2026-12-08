@@ -50,6 +50,8 @@ class MaiGOClient(Protocol):
 
     async def patch_signal(self, checkout_id: str, signal_id: int, payload: Dict[str, Any]) -> Dict[str, Any]: ...
 
+    async def post_board(self, payload: Dict[str, Any]) -> Dict[str, Any]: ...
+
     async def close(self) -> None: ...
 
 
@@ -208,6 +210,19 @@ class HttpMaiGOClient:
             return dict(data) if isinstance(data, dict) else {}
         except httpx.HTTPError as exc:
             raise MaiGOClientError(f"更新 MaiGO 实时信令失败: {exc}") from exc
+
+    async def post_board(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """向 MaiGO 留言板贴一条跨端留言（例如将未知热梗或求知线索静默派给后台研究分身）。"""
+        if not self._base_url:
+            raise MaiGOClientError("MaiGO 服务端地址未配置")
+        client = self._get_client()
+        try:
+            resp = await client.post("/api/v1/board", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return dict(data) if isinstance(data, dict) else {}
+        except httpx.HTTPError as exc:
+            raise MaiGOClientError(f"向 MaiGO 留言板贴留言失败: {exc}") from exc
 
     async def download_media(self, media_id: str) -> bytes:
         """从 MaiGO 拉取跨端临时中转图片的原始字节（JPEG/PNG）。"""

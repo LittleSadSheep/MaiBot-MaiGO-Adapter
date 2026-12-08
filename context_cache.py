@@ -350,6 +350,7 @@ class CachedVisibilityView:
     live_context: str = ""
     open_promises: List[Dict[str, Any]] = None  # type: ignore[assignment]
     fresh_topics: List[Dict[str, Any]] = None  # type: ignore[assignment]
+    board_messages: List[Dict[str, Any]] = None  # type: ignore[assignment]
     save_brief: str = ""
     upcoming_schedule: List[Dict[str, Any]] = None  # type: ignore[assignment]
     schedule_window_start: str = ""
@@ -361,6 +362,8 @@ class CachedVisibilityView:
             self.open_promises = []
         if self.fresh_topics is None:
             self.fresh_topics = []
+        if self.board_messages is None:
+            self.board_messages = []
         if self.upcoming_schedule is None:
             self.upcoming_schedule = []
 
@@ -371,6 +374,7 @@ class CachedVisibilityView:
             "live_context": self.live_context,
             "open_promises": list(self.open_promises),
             "fresh_topics": list(self.fresh_topics),
+            "board_messages": list(self.board_messages),
             "save_brief": self.save_brief,
             "upcoming_schedule": list(self.upcoming_schedule),
             "schedule_window_start": self.schedule_window_start,
@@ -386,6 +390,7 @@ class CachedVisibilityView:
             live_context=str(data.get("live_context") or ""),
             open_promises=list(data.get("open_promises") or []),
             fresh_topics=list(data.get("fresh_topics") or []),
+            board_messages=list(data.get("board_messages") or []),
             save_brief=str(data.get("save_brief") or ""),
             upcoming_schedule=list(data.get("upcoming_schedule") or []),
             schedule_window_start=str(data.get("schedule_window_start") or ""),
@@ -432,6 +437,7 @@ class ContextCacheStore:
             live_context=str(payload.get("live_context") or ""),
             open_promises=[dict(item) for item in (payload.get("open_promises") or ()) if isinstance(item, dict)],
             fresh_topics=[dict(item) for item in (payload.get("fresh_topics") or ()) if isinstance(item, dict)],
+            board_messages=[dict(item) for item in (payload.get("board_messages") or ()) if isinstance(item, dict)],
             save_brief=str(payload.get("save_brief") or ""),
             upcoming_schedule=[
                 dict(item) for item in (payload.get("upcoming_schedule") or ()) if isinstance(item, dict)
@@ -526,7 +532,8 @@ def insert_stable_brief_item(items: List[Any], text: str, *, item_id: str = "mai
         "必须在同一轮调用已在可用工具列表中的 relay_to_live 工具（kind='action'）实时同步过去（未开播会自动转为下场待兑现约定），切勿只口头答应不调用；\n"
         "- 若正在直播期间群里有人聊到有趣点子或建议、你自己觉得挺好玩想顺手在直播里参考试试，可主动调用 relay_to_live（kind='idea'）提炼一句话递过去（权重低于直播间 SC，不会打断当前主线，切勿原样照搬刷屏群聊）；\n"
         "- 涉及未来开播时间、活动安排与日程计划时，一律以上方【近期日程与未来安排】为准；表中未列出的日期与活动均属尚未定档，被问到时如实说明还没定好，不替自己敲定具体时间或企划（问及更远期的特定活动可先用 recall_life 查证）；"
-        "刷到或听说的外界活动与群友近况只代表你知道这件事，不代表你自己要参加或已经去过，小道传闻切勿当官宣说。\n"
+        "刷到或听说的外界活动与群友近况只代表你知道这件事，不代表你自己要参加或已经去过，小道传闻切勿当官宣说；\n"
+        "- 若群里反复刷你不认识的新热梗、奇怪固定句式或让你好奇的新技术/新事物，可顺手调用 lookup_unknown_topic 悄悄记给后台去查（查完会沉淀进跨端见闻，下次就能接上），不要中断当前聊天也不要嘴上宣称正在后台查资料。\n"
         "</maigo-life-brief>"
     )
     new_items.insert(pos, build_context_item(wrapped, item_id=item_id, stable=True))
@@ -556,11 +563,13 @@ _EPISTEMIC_LABELS = {
 _PLATFORM_LABELS = {
     "bilibili": "B站",
     "x": "X",
+    "telegram": "TG频道",
     "rss": "订阅源",
     "qq": "QQ群",
     "live": "直播间",
     "minecraft": "Minecraft",
     "daily": "日常浏览",
+    "hermes_research": "后台查证",
     "manual": "手动录入",
 }
 
@@ -655,6 +664,11 @@ def format_dynamic_block(
             if epistemic == "rumor" or scope_type == "peer":
                 if hint:
                     line += f" — {hint}"
+            # 非私密见闻原样保留公开链接，便于群友提起时麦麦顺手把之前看过的原链接甩出来
+            topic_vis = str(topic.get("visibility") or "public").strip().lower()
+            src_url = " ".join(str(topic.get("source_url") or "").split()).strip()
+            if topic_vis != "private" and src_url.startswith(("http://", "https://")):
+                line += f" 链接：{src_url}"
             tlines.append(line)
             added_topics += 1
         if len(tlines) > 1:
