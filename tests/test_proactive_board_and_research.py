@@ -31,11 +31,16 @@ class _BoardStubClient:
 
     def __init__(self) -> None:
         self.posted_boards: List[Dict[str, Any]] = []
+        self.posted_sightings: List[Dict[str, Any]] = []
         self.board_messages_by_vis: Dict[str, List[Dict[str, Any]]] = {"public": [], "group": [], "private": []}
         self.active_sessions: List[Dict[str, Any]] = []
 
     async def post_events(self, events: List[Dict[str, Any]]) -> Dict[str, Any]:
         return {"accepted": len(events)}
+
+    async def post_sighting(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self.posted_sightings.append(dict(payload))
+        return {"ok": True, "deduplicated": False, "topic_id": 700 + len(self.posted_sightings)}
 
     async def get_context(
         self,
@@ -204,7 +209,10 @@ async def test_stash_random_delay_topic_match_cold_group_and_single_target() -> 
         assert "直接跳过什么都不发" in call["intent"]
         assert "名场面原句" in call["intent"]
         assert "跨梗" in call["intent"]
+        assert "群友A：最近格雷科技模组的供电线路又炸了" in call["intent"]
         assert plugin._proactive_board.stash_size == 0
+        # 模拟 Maisaka 通过预演实际把这条主动分享发出群聊，核销待确认凭证
+        plugin._proactive_board.record_self_reply(group_id=NOTIFY_GROUP_ID)
 
         # 3. 再来一条与两群当前话题都无关的分享 -> 群 10001 刚在 1 分钟前说过话（热闹避让）暂缓
         client.board_messages_by_vis["group"] = [
@@ -315,6 +323,8 @@ async def test_unanswered_lock_human_unlock_daily_limit_and_privacy_isolation() 
         await plugin.refresh_once()
         assert len(host.trigger_calls) == 1
         assert host.trigger_calls[0]["metadata"]["board_message_id"] == 301
+        # 模拟 Maisaka 实际把 msg 301 发进了群聊（之后群里无人接话应触发锁定）
+        plugin._proactive_board.record_self_reply(group_id=WHITELIST_GROUP_ID)
 
         # 2. 次日 10:00（已过 24 小时冷却与每日上限重置），但群里一直没人回应 -> 无人回应锁继续拦住
         clock.now_ms = _ts_ms(2026, 12, 9, 10, 0)
@@ -433,5 +443,69 @@ async def test_lookup_unknown_topic_dispatches_to_hermes_research_with_dedup() -
         res4 = await plugin.handle_lookup_unknown_topic(query="另一个新热梗")
         assert res4["success"] is True
         assert len(client.posted_boards) == 2
+    finally:
+        await plugin.on_unload()
+
+
+async def test_proactive_reaction_rehearsal_and_silent_veto_rollback() -> None:
+    """验证反应预演带入最近 10 分钟匿名在场群友语境，以及 90s 无出站发言自动回滚冷却与每日上限。"""
+    host = FakeHost()
+    client = _BoardStubClient()
+    clock = ManualClock(_ts_ms(2026, 12, 8, 15, 0))
+    plugin = await _make_plugin(
+        host,
+        client,
+        clock,
+        allowed_groups=[WHITELIST_GROUP_ID, NOTIFY_GROUP_ID],
+        min_delay_s=0,
+        max_delay_s=0,
+        daily_limit=1,
+    )
+    try:
+        # 1. 在群 10001 模拟两名不同群友在 10 分钟内对话，验证仅带入匿名角色标签（严禁带出真实 QQ 号）
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "888111", "刚下班好困，想看点抽象整活")
+        )
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "888222", "有啥魔性音乐推荐吗")
+        )
+        client.board_messages_by_vis["group"] = [
+            _board_msg(
+                601,
+                summary="魔性抽象 AI 翻唱巴拉巴拉蹦合集",
+                reaction="0:42 开始难绷",
+                created_at_ms=clock(),
+            )
+        ]
+        clock.advance(60_000)
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+        intent = host.trigger_calls[0]["intent"]
+        assert "群友A：刚下班好困，想看点抽象整活" in intent
+        assert "群友B：有啥魔性音乐推荐吗" in intent
+        assert "888111" not in intent and "888222" not in intent
+
+        # 此时因 daily_limit=1 暂消耗完毕，再收到一条应被暂留
+        client.board_messages_by_vis["group"] = [
+            _board_msg(602, summary="另一条整活合集", created_at_ms=clock())
+        ]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+
+        # 2. 假设 Maisaka 预演后静默否决（90 秒内未发出任何聊天回复） -> 到 11 分钟后既过 90s 回滚也过 10 分钟轻退避
+        clock.advance(11 * 60_000)
+        await plugin.refresh_once()
+        # 每日额度已回滚、无人回应锁也回滚、3 小时重冷却退化为 10 分钟轻退避 -> 允许向同群或新群再次触发 602
+        assert len(host.trigger_calls) == 2
+        assert host.trigger_calls[1]["metadata"]["board_message_id"] == 602
+
+        # 3. 本次模拟真实发送，随后即使经过 15 分钟也不会被误回滚
+        plugin._proactive_board.record_self_reply(group_id=WHITELIST_GROUP_ID)
+        clock.advance(15 * 60_000)
+        client.board_messages_by_vis["group"] = [
+            _board_msg(603, summary="第三条测试素材", created_at_ms=clock())
+        ]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 2  # 已达 daily_limit=1 且无人回应锁真实保持生效
     finally:
         await plugin.on_unload()

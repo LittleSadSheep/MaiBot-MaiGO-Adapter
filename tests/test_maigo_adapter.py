@@ -115,6 +115,11 @@ class _StubMaiGOClient:
         self.posted_batches.append(list(events))
         return {"ok": True, "accepted": len(events), "deduplicated": 0}
 
+    async def post_sighting(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.fail_network:
+            raise plugin_mod.MaiGOClientError("network down")
+        return {"ok": True, "deduplicated": False, "topic_id": 901, "payload": payload}
+
     async def get_context(
         self,
         *,

@@ -266,6 +266,50 @@ class ResearchConfig(PluginConfigBase):
     dedup_window_ms: int = Field(default=21_600_000, ge=0, description="同一查询词在此窗口内不重复派单（毫秒，默认 6 小时）")
 
 
+class EmbodiedConfig(PluginConfigBase):
+    """单核具身注意力、播中说话打字避让、群聊公共话题上推与现场 B 站检索配置。"""
+
+    __ui_label__ = "单核具身与现场检索"
+
+    enabled: bool = Field(default=True, description="是否开启直播期手脑占用节律调整与说话-打字避让")
+    speaking_defer_min_ms: int = Field(
+        default=1_800,
+        ge=0,
+        le=3_500,
+        description="主播正开口说话时群聊发信避让延迟下限（毫秒，严格小于宿主 5s 钩子上限）",
+    )
+    speaking_defer_max_ms: int = Field(
+        default=2_800,
+        ge=0,
+        le=3_500,
+        description="主播正开口说话时群聊发信避让延迟上限（毫秒）",
+    )
+    group_to_live_topic_enabled: bool = Field(
+        default=True,
+        description="是否在播期间从白名单互通群提炼公共热议话题推入直播话题匣（严禁私聊与个人近况）",
+    )
+    group_topic_cooldown_minutes: int = Field(
+        default=20,
+        ge=1,
+        le=120,
+        description="同一白名单群向直播端上推公共话题的最小冷却间隔（分钟）",
+    )
+    bili_search_enabled: bool = Field(
+        default=True,
+        description="是否启用群聊联想现场搜索 B 站视频与高赞热评工具",
+    )
+    bili_bin: str = Field(
+        default="",
+        description="显式指定 bili 可执行文件路径；留空时自动探测 PATH 与常用用户目录",
+    )
+    bili_search_cooldown_ms: int = Field(
+        default=15_000,
+        ge=0,
+        le=120_000,
+        description="两次现场 B 站搜索之间的短冷却间隔（毫秒）",
+    )
+
+
 class MaiGOAdapterConfig(PluginConfigBase):
     """MaiBot-MaiGO-Adapter 顶层配置根。"""
 
@@ -279,3 +323,4 @@ class MaiGOAdapterConfig(PluginConfigBase):
     backfill: BackfillConfig = Field(default_factory=BackfillConfig)
     proactive_share: ProactiveShareConfig = Field(default_factory=ProactiveShareConfig)
     research: ResearchConfig = Field(default_factory=ResearchConfig)
+    embodied: EmbodiedConfig = Field(default_factory=EmbodiedConfig)

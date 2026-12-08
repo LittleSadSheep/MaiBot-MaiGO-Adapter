@@ -59,12 +59,14 @@ class GoLiveAnnouncer:
         state_path: Optional[Path],
         logger: Optional[logging.Logger] = None,
         clock_ms: Callable[[], int] = _default_now_ms,
+        on_group_notified: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self._ctx = ctx
         self._settings = settings
         self._state_path = state_path
         self._logger = logger or logging.getLogger("plugin.maigo_adapter")
         self._clock_ms = clock_ms
+        self._on_group_notified = on_group_notified
         self._announced: List[str] = []
 
     def update_settings(self, settings: GoLiveSettings) -> None:
@@ -146,6 +148,8 @@ class GoLiveAnnouncer:
         )
         if isinstance(res, dict) and res.get("success") is True:
             self._logger.info(f"已触发 QQ 麦麦到群 {group_id} 喊人看直播（checkout={checkout_id}）")
+            if self._on_group_notified is not None:
+                self._on_group_notified(checkout_id, group_id)
         else:
             self._logger.warning(f"跨端开播喊人未被宿主受理（群 {group_id}）: {res}")
 

@@ -33,8 +33,11 @@ _KEEP_SEEN_IDS = 300
 _MAX_RECENT_GROUP_MSGS = 24
 _TOPIC_MATCH_WINDOW_MS = 15 * 60 * 1000
 _RECENT_BUSY_COUNT_WINDOW_MS = 5 * 60 * 1000
+_REHEARSAL_WINDOW_MS = 10 * 60 * 1000
 _PROFILE_WINDOW_MS = 24 * 60 * 60 * 1000
 _LIVE_STALE_DEFAULT_MS = 180_000
+_DEFAULT_VETO_TIMEOUT_MS = 90_000
+_VETO_LIGHT_BACKOFF_MS = 10 * 60 * 1000
 
 # 提取英文技术词与连续中文片段，再对中文片段做去虚词 2~4 字滑窗切分以精准匹配无空格中文聊天
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+#.-]{1,23}")
@@ -152,6 +155,11 @@ def _looks_sarcastic(text: str) -> bool:
     return any(marker in low for marker in _SARCASM_MARKERS)
 
 
+# 供同插件具身公共话题提炼模块复用同一套中文拆词与反串判定逻辑
+extract_chat_tokens = _extract_tokens
+looks_sarcastic = _looks_sarcastic
+
+
 def _has_active_live_session(active_sessions: Sequence[Dict[str, Any]], *, now_ms: int) -> bool:
     """判断 MaiGO 当前是否存在健康在播的直播/游戏场次（供单线程心智门控使用）。"""
     for item in active_sessions:
@@ -189,6 +197,46 @@ class ProactiveShareSettings:
     skip_when_live: bool = True
     unanswered_lock_limit: int = 1
     group_profile_auto_enabled: bool = True
+    veto_timeout_ms: int = _DEFAULT_VETO_TIMEOUT_MS
+
+
+@dataclass
+class PendingShareCheck:
+    """待核对是否被 Maisaka 静默否决的触发记录，超时未出站即自动回滚计数与冷却。"""
+
+    group_id: str
+    message_id: int
+    triggered_at_ms: int
+    prev_last_shared_ms: int
+    prev_unanswered: int
+    expires_check_ms: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "group_id": self.group_id,
+            "message_id": self.message_id,
+            "triggered_at_ms": self.triggered_at_ms,
+            "prev_last_shared_ms": self.prev_last_shared_ms,
+            "prev_unanswered": self.prev_unanswered,
+            "expires_check_ms": self.expires_check_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> Optional["PendingShareCheck"]:
+        gid = str(data.get("group_id") or "").strip()
+        if not gid:
+            return None
+        try:
+            return cls(
+                group_id=gid,
+                message_id=int(data["message_id"]),
+                triggered_at_ms=int(data["triggered_at_ms"]),
+                prev_last_shared_ms=int(data.get("prev_last_shared_ms") or 0),
+                prev_unanswered=max(0, int(data.get("prev_unanswered") or 0)),
+                expires_check_ms=int(data["expires_check_ms"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
 
 
 @dataclass
@@ -294,6 +342,7 @@ class ProactiveBoardDispatcher:
         self._daily_date: str = ""
         self._daily_count: int = 0
         self._self_reply_times_ms: List[int] = []
+        self._pending_checks: List[PendingShareCheck] = []
 
     def update_settings(self, settings: ProactiveShareSettings) -> None:
         self._settings = settings
@@ -324,6 +373,13 @@ class ProactiveBoardDispatcher:
             }
         self._daily_date = str(raw.get("daily_date") or "")
         self._daily_count = max(0, int(raw.get("daily_count") or 0))
+        self._pending_checks = [
+            chk
+            for entry in (raw.get("pending_checks") or ())
+            if isinstance(entry, dict)
+            for chk in [PendingShareCheck.from_dict(entry)]
+            if chk is not None
+        ]
 
     def save(self) -> None:
         """原子写盘持久化主动分享状态，重启后不丢冷却计数、不重复发声。"""
@@ -335,6 +391,7 @@ class ProactiveBoardDispatcher:
             "groups": {gid: st.to_persisted_dict() for gid, st in self._groups.items()},
             "daily_date": self._daily_date,
             "daily_count": self._daily_count,
+            "pending_checks": [chk.to_dict() for chk in self._pending_checks],
         }
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -422,12 +479,64 @@ class ProactiveBoardDispatcher:
             self.save()
 
     def record_self_reply(self, *, group_id: str = "") -> None:
-        """记录麦麦自身发出聊天回复的时间，用于「俩手一个脑子」密集用脑避让。"""
-        del group_id
+        """记录麦麦自身发出聊天回复的时间，并核销对应群待确认的主动分享记录。"""
         now_ms = int(self._clock_ms())
         self._self_reply_times_ms.append(now_ms)
         cutoff = now_ms - max(self._settings.self_busy_window_ms, 60_000)
         self._self_reply_times_ms = [t for t in self._self_reply_times_ms if t >= cutoff][-16:]
+        gid = (group_id or "").strip()
+        if gid and self._pending_checks:
+            before = len(self._pending_checks)
+            self._pending_checks = [chk for chk in self._pending_checks if chk.group_id != gid]
+            if len(self._pending_checks) != before:
+                self.save()
+
+    def _reconcile_vetoed_shares(self, now_ms: int) -> bool:
+        """超时未检测到出站发言的触发判定为 Maisaka 静默否决：回滚每日额度、无人回应锁与重冷却。"""
+        if not self._pending_checks:
+            return False
+        still_pending: List[PendingShareCheck] = []
+        rolled_back = False
+        for chk in self._pending_checks:
+            if now_ms < chk.expires_check_ms:
+                still_pending.append(chk)
+                continue
+            rolled_back = True
+            st = self._group_state(chk.group_id)
+            if st.unanswered_shares > 0:
+                st.unanswered_shares = max(0, st.unanswered_shares - 1)
+            if self._settings.group_cooldown_ms > 0:
+                target_last = chk.triggered_at_ms - max(0, self._settings.group_cooldown_ms - _VETO_LIGHT_BACKOFF_MS)
+                st.last_shared_ms = max(chk.prev_last_shared_ms, target_last)
+            else:
+                st.last_shared_ms = chk.prev_last_shared_ms
+            if self._daily_count > 0 and self._local_dt(chk.triggered_at_ms).strftime("%Y-%m-%d") == self._daily_date:
+                self._daily_count -= 1
+            self._logger.info(
+                f"群 {chk.group_id} 主动分享（board_msg=#{chk.message_id}）超时未外发，"
+                "判定为 Maisaka 预演跳过，已回滚每日次数与长冷却"
+            )
+        self._pending_checks = still_pending
+        return rolled_back
+
+    def _build_recent_chat_snapshot(self, group_id: str, now_ms: int) -> List[str]:
+        """整理目标群最近 10 分钟在场匿名群友的简短对话脉络（严禁包含真实账号 ID），供反应预演。"""
+        st = self._groups.get(group_id)
+        if st is None or not st.recent_messages:
+            return []
+        cutoff = now_ms - _REHEARSAL_WINDOW_MS
+        window_msgs = [(ts, uid, txt) for ts, uid, txt in st.recent_messages if ts >= cutoff and txt.strip()]
+        if not window_msgs:
+            return []
+        alias_map: Dict[str, str] = {}
+        lines: List[str] = []
+        for _ts, uid, txt in window_msgs[-5:]:
+            key = uid or "__anon__"
+            if key not in alias_map:
+                idx = len(alias_map)
+                alias_map[key] = f"群友{chr(ord('A') + idx)}" if idx < 26 else f"群友#{idx + 1}"
+            lines.append(f"- {alias_map[key]}：{txt[:80]}")
+        return lines
 
     def _is_self_chat_busy(self, now_ms: int) -> bool:
         """过去 self_busy_window_ms 内麦麦连回 >= 2 条消息视为正高强度聊天，暂缓搬运手机见闻。"""
@@ -572,7 +681,14 @@ class ProactiveBoardDispatcher:
             score += 25.0
         return score, "cold_group", list(st.confident_topics)
 
-    def _build_proactive_prompt(self, share: StashedBoardShare, *, mode: str, group_topics: Sequence[str]) -> str:
+    def _build_proactive_prompt(
+        self,
+        share: StashedBoardShare,
+        *,
+        mode: str,
+        group_topics: Sequence[str],
+        recent_chat_lines: Sequence[str] = (),
+    ) -> str:
         """构造「一句话吐槽 + 原始链接」的自然主动发声提示，并将最终否决权交给 Maisaka。"""
         where = _SOURCE_LABELS.get(share.source_branch, "网上")
         link_block = ""
@@ -592,13 +708,16 @@ class ProactiveBoardDispatcher:
             if group_topics
             else ""
         )
+        rehearsal_block = ""
+        if recent_chat_lines:
+            rehearsal_block = "\n【该群最近 10 分钟在场对话脉络】\n" + "\n".join(recent_chat_lines)
         return (
             f"你刚才空闲刷{where}时顺手看到一个挺有意思的内容：{share.summary}{react_line}{link_block}\n"
-            f"{scene_hint}{profile_line}\n"
+            f"{scene_hint}{profile_line}{rehearsal_block}\n"
             "【表达与把关要求】\n"
-            "1. 先看一眼上面最近的真实群聊记录，并凭你对这个群的了解想想大家看到这东西大概会有什么反应或接话：\n"
-            "   如果觉得这群人不太会接茬、大家正在严肃讨论正事、气氛不对、有人在反串阴阳，"
-            "或你觉得这个群友会雷这个内容，就直接跳过什么都不发，千万别硬插话；\n"
+            "1. 先看一眼上面最近的真实群聊记录与此刻在场活跃群友的说话基调，做一次迅速的反应预演：\n"
+            "   想想眼前这几个人看到这东西大概会怎么接话、会不会乐一下；如果觉得接不上话冷场概率大、"
+            "大家正在严肃讨论正事、有人在反串阴阳或踩到此刻在场群友的雷区，就直接跳过什么都不发，千万别硬插话；\n"
             "2. 如果决定发，像真人随手搬运一样，**完全不必绞尽脑汁硬想精彩评语**：\n"
             "   - 可以直接复述里面的名场面原句/热评原话 + 甩出原始链接，或者就极短一两句随口吐槽 + 链接；\n"
             "   - 如果正好自然联想到你记忆里的旧梗或群里常玩的梗，可以顺手跨梗接一下（想不到千万别硬凑）；\n"
@@ -622,38 +741,40 @@ class ProactiveBoardDispatcher:
             return []
         now_ms = int(self._clock_ms())
         self._rollover_daily_counter(now_ms)
+        rolled_back = self._reconcile_vetoed_shares(now_ms)
 
         # 1. 先清理超出 4~6 小时保质期的旧条目：过了时机就自然忘掉，绝不积压补发
         before = len(self._stash)
         self._stash = [item for item in self._stash if item.expires_at_ms > now_ms]
         expired_dropped = len(self._stash) != before
+        dirty = expired_dropped or rolled_back
 
         if not self._stash:
-            if expired_dropped:
+            if dirty:
                 self.save()
             return []
 
         # 2. 全局护栏：日上限、深夜免打扰、播中避让、自身密集聊天避让
         if self._settings.daily_limit <= 0 or self._daily_count >= self._settings.daily_limit:
-            if expired_dropped:
+            if dirty:
                 self.save()
             return []
         if self._is_quiet_hours(now_ms):
-            if expired_dropped:
+            if dirty:
                 self.save()
             return []
         if self._settings.skip_when_live and _has_active_live_session(active_sessions, now_ms=now_ms):
-            if expired_dropped:
+            if dirty:
                 self.save()
             return []
         if self._is_self_chat_busy(now_ms):
-            if expired_dropped:
+            if dirty:
                 self.save()
             return []
 
         allowed_groups = list(self._settings.allowed_group_ids)
         if not allowed_groups:
-            if expired_dropped:
+            if dirty:
                 self.save()
             return []
 
@@ -687,7 +808,13 @@ class ProactiveBoardDispatcher:
                 remaining.append(share)
                 continue
 
-            prompt = self._build_proactive_prompt(share, mode=mode, group_topics=group_topics)
+            recent_lines = self._build_recent_chat_snapshot(chosen_gid, now_ms)
+            prompt = self._build_proactive_prompt(
+                share,
+                mode=mode,
+                group_topics=group_topics,
+                recent_chat_lines=recent_lines,
+            )
             try:
                 res = await self._ctx.maisaka.proactive.trigger(
                     stream_id,
@@ -709,9 +836,21 @@ class ProactiveBoardDispatcher:
 
             if isinstance(res, dict) and res.get("success") is True:
                 st = self._group_state(chosen_gid)
+                prev_last_shared = st.last_shared_ms
+                prev_unanswered = st.unanswered_shares
                 st.last_shared_ms = now_ms
                 st.unanswered_shares += 1
                 self._daily_count += 1
+                self._pending_checks.append(
+                    PendingShareCheck(
+                        group_id=chosen_gid,
+                        message_id=share.message_id,
+                        triggered_at_ms=now_ms,
+                        prev_last_shared_ms=prev_last_shared,
+                        prev_unanswered=prev_unanswered,
+                        expires_check_ms=now_ms + max(1_000, int(self._settings.veto_timeout_ms)),
+                    )
+                )
                 sent_this_tick = True
                 dispatched.append((share.message_id, chosen_gid))
                 self._logger.info(
@@ -722,7 +861,7 @@ class ProactiveBoardDispatcher:
                 remaining.append(share)
 
         self._stash = remaining
-        if dispatched or expired_dropped:
+        if dispatched or dirty:
             self.save()
         return dispatched
 
