@@ -467,6 +467,8 @@ class ContextCacheStore:
         self._clock_ms = clock_ms
         self._views: Dict[str, CachedVisibilityView] = {}
         self.active_sessions: List[Dict[str, Any]] = []
+        # 非直播的独立游戏游玩会话（与直播 active_sessions 严格分离，绝不触发开播通知与播中节律）
+        self.active_game_sessions: List[Dict[str, Any]] = []
 
     def view_of(self, visibility: str) -> CachedVisibilityView:
         """返回指定可见性分桶的只读或当前缓存视图（默认空视图）。"""
@@ -502,12 +504,25 @@ class ContextCacheStore:
         self._views[visibility] = view
         if update_active_sessions and "active_sessions" in payload and isinstance(payload.get("active_sessions"), list):
             self.active_sessions = [dict(item) for item in payload["active_sessions"] if isinstance(item, dict)]
+        if (
+            update_active_sessions
+            and "active_game_sessions" in payload
+            and isinstance(payload.get("active_game_sessions"), list)
+        ):
+            self.active_game_sessions = [
+                dict(item) for item in payload["active_game_sessions"] if isinstance(item, dict)
+            ]
         self.save()
         return view
 
     def set_active_sessions(self, sessions: Sequence[Dict[str, Any]]) -> None:
         """更新本轮多视图汇总后的活跃会话列表并落盘。"""
         self.active_sessions = [dict(item) for item in sessions if isinstance(item, dict)]
+        self.save()
+
+    def set_active_game_sessions(self, sessions: Sequence[Dict[str, Any]]) -> None:
+        """更新本轮多视图汇总后的活跃非直播游戏会话列表并落盘。"""
+        self.active_game_sessions = [dict(item) for item in sessions if isinstance(item, dict)]
         self.save()
 
     def load(self) -> None:
@@ -520,6 +535,7 @@ class ContextCacheStore:
             self._logger.error(f"读取 MaiGO 本地缓存失败（{self._path}），从空状态起步: {exc}")
             self._views = {}
             self.active_sessions = []
+            self.active_game_sessions = []
             return
         views_raw = raw.get("views") if isinstance(raw, dict) else {}
         if isinstance(views_raw, dict):
@@ -529,6 +545,9 @@ class ContextCacheStore:
         sessions_raw = raw.get("active_sessions") if isinstance(raw, dict) else []
         if isinstance(sessions_raw, list):
             self.active_sessions = [dict(s) for s in sessions_raw if isinstance(s, dict)]
+        game_sessions_raw = raw.get("active_game_sessions") if isinstance(raw, dict) else []
+        if isinstance(game_sessions_raw, list):
+            self.active_game_sessions = [dict(s) for s in game_sessions_raw if isinstance(s, dict)]
 
     def save(self) -> None:
         """原子写盘持久化缓存。"""
@@ -537,6 +556,7 @@ class ContextCacheStore:
         payload = {
             "views": {vis: view.to_dict() for vis, view in self._views.items()},
             "active_sessions": list(self.active_sessions),
+            "active_game_sessions": list(self.active_game_sessions),
         }
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -583,6 +603,9 @@ def insert_stable_brief_item(items: List[Any], text: str, *, item_id: str = "mai
         "查具体话题或实体时传 query 并可配 source（live/qq/minecraft/bilibili/x/rss/world/schedule）筛选来源，查全部历史传 days=0；\n"
         "- 你和正在直播/玩 MC 的你是同一个人：当你答应在当前直播/游戏里顺手帮忙办一件事时，"
         "必须在同一轮调用已在可用工具列表中的 relay_to_live 工具（kind='action'）实时同步过去（未开播会自动转为下场待兑现约定），切勿只口头答应不调用；\n"
+        "- 当白名单群友或私聊邀请你进 Minecraft 服务器一起玩时，由你按当下兴致、安排与实机状态自主决定要不要上线："
+        "决定上线时必须在同一轮调用已在可用工具列表中的 minecraft_session 工具（action='wake'，写明上号缘由），待工具返回真实结果后再答复，切勿没调工具就口头答应上线；"
+        "若暂不想上线自然婉拒即可，无需调用工具；已在服里且决定提前下线时也可调用 minecraft_session（action='sleep'）；\n"
         "- 若正在直播期间群里有人聊到有趣点子或建议、你自己觉得挺好玩想顺手在直播里参考试试，可主动调用 relay_to_live（kind='idea'）提炼一句话递过去（权重低于直播间 SC，不会打断当前主线，切勿原样照搬刷屏群聊）；\n"
         "- 涉及未来开播时间、活动安排与日程计划时，一律以上方【近期日程与未来安排】为准；表中未列出的日期与活动均属尚未定档，被问到时如实说明还没定好，不替自己敲定具体时间或企划（问及更远期的特定活动可先用 recall_life 查证）；"
         "刷到或听说的外界活动与群友近况只代表你知道这件事，不代表你自己要参加或已经去过，小道传闻切勿当官宣说；\n"
@@ -665,15 +688,23 @@ def format_dynamic_block(
     target_visibility: str = "group",
     is_quiet_hours: bool = False,
     is_offline_idle: bool = False,
+    is_in_game_session: bool = False,
     suspend_offline_promises: bool = False,
 ) -> str:
-    """将快层动态信息、实机在播/离线状态、作息约束、多维见闻与高置信度预召回格式化为参考块。"""
+    """将快层动态信息、实机在播/游玩/离线状态、作息约束、多维见闻与高置信度预召回格式化为参考块。"""
     sections: List[str] = []
     if is_offline_idle and "开直播" not in live_context:
-        sections.append(
-            "【当前实机状态】你此刻没有在开直播，也没有在运行 Minecraft 游戏客户端"
-            "（被问到“现在在玩吗/在播吗”时如实说现在没开游戏；严禁在群里自发汇报模组排查进展，严禁许诺“等下出来喊你看/马上截图”）。"
-        )
+        if is_in_game_session:
+            sections.append(
+                "【当前实机状态】你此刻没有在开直播，但正在 Minecraft 服务器里游玩"
+                "（别把游戏游玩说成在直播，也别说成没开游戏；想提前下线可由游戏内自行下线或调用 minecraft_session(action='sleep')）。"
+            )
+        else:
+            sections.append(
+                "【当前实机状态】你此刻没有在开直播，也没有在运行 Minecraft 游戏客户端"
+                "（被问到“现在在玩吗/在播吗”时如实说现在没开游戏；若有人约你进服且你决定上线，请调用 minecraft_session 工具后再回应；"
+                "严禁在群里自发汇报模组排查进展，严禁许诺“等下出来喊你看/马上截图”）。"
+            )
     if is_quiet_hours:
         sections.append(
             "【深夜静默约束】当前是深夜休息时段：除非群友刚刚直接点名问你，否则不要主动抛新话题或分享外界见闻，简短接完即安静 wait。"

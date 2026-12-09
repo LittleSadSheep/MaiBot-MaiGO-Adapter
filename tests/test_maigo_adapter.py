@@ -36,6 +36,17 @@ class _StubMaiGOClient:
         self.recall_calls: List[Dict[str, Any]] = []
         self.relay_calls: List[Dict[str, Any]] = []
         self.patch_calls: List[Dict[str, Any]] = []
+        self.command_calls: List[Dict[str, Any]] = []
+        self.command_response: Dict[str, Any] = {
+            "ok": True,
+            "command_id": "cmd-mc-1",
+            "target_branch": "maicraft",
+            "source_branch": "maibot",
+            "action": "wake",
+            "status": "completed",
+            "outcome": "woken",
+            "message": "已上线进入 Minecraft 服务器。",
+        }
         self.media_blobs: Dict[str, bytes] = {}
         self.relay_response: Dict[str, Any] = {
             "ok": True,
@@ -205,6 +216,24 @@ class _StubMaiGOClient:
         if media_id not in self.media_blobs:
             raise plugin_mod.MaiGOClientError(f"missing media {media_id}")
         return self.media_blobs[media_id]
+
+    async def dispatch_branch_command(
+        self,
+        target_branch: str,
+        payload: Dict[str, Any],
+        *,
+        timeout_ms: int | None = None,
+    ) -> Dict[str, Any]:
+        if self.fail_network:
+            raise plugin_mod.MaiGOClientError("network down")
+        self.command_calls.append(
+            {
+                "target_branch": target_branch,
+                "payload": dict(payload),
+                "timeout_ms": timeout_ms,
+            }
+        )
+        return dict(self.command_response)
 
     async def close(self) -> None:
         return None
@@ -1277,5 +1306,137 @@ async def test_multidim_sighting_peer_scope_isolation_and_rumor_guard() -> None:
         assert r_call["success"] is True
         assert client.recall_calls[-1]["source"] == "world"
         assert client.recall_calls[-1]["context_scope"] == f"qq:group:{WHITELIST_GROUP_ID}"
+    finally:
+        await plugin.on_unload()
+
+
+async def test_minecraft_session_tool_whitelist_outcomes_and_game_presence() -> None:
+    """minecraft_session 工具走白名单鉴权、真实透传唤醒/拒绝/休眠结果，并把游戏在线态与直播开播彻底隔离。"""
+    clock = ManualClock(start_ms=1_780_000_000_000)
+    host = FakeHost()
+    client = _StubMaiGOClient()
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: client, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config(notify_groups=[NOTIFY_GROUP_ID])
+    await plugin.on_load()
+
+    try:
+        # 1. 非白名单公开群：直接拒绝，不发任何 MaiGO 控制指令
+        denied = await plugin.handle_minecraft_session(
+            reason="陌生群喊上号",
+            action="wake",
+            group_id=NON_WHITELIST_GROUP_ID,
+            stream_id=NON_WHITELIST_STREAM_ID,
+        )
+        assert denied["success"] is False
+        assert "未开启联动控制" in denied["error"]
+        assert client.command_calls == []
+
+        # 2. 白名单群自主决定上号：向 maicraft 分支派发 wake 并同步回传 woken
+        await plugin.track_inbound_message(
+            message=_inbound_msg(
+                session_id=WHITELIST_STREAM_ID,
+                user_id="10001",
+                nickname="老熟人甲",
+                text="@麦麦 111 上号玩 MC",
+                group_id=WHITELIST_GROUP_ID,
+            )
+        )
+        woken = await plugin.handle_minecraft_session(
+            reason="群里老熟人甲喊 111 上号一起玩",
+            action="wake",
+            group_id=WHITELIST_GROUP_ID,
+            stream_id=WHITELIST_STREAM_ID,
+        )
+        assert woken["success"] is True
+        assert woken["outcome"] == "woken"
+        assert "成功登录进入 Minecraft 服务器" in woken["content"]
+        assert len(client.command_calls) == 1
+        req = client.command_calls[0]
+        assert req["target_branch"] == "maicraft"
+        assert req["payload"]["action"] == "wake"
+        assert req["payload"]["requester"] == "老熟人甲"
+        assert req["payload"]["wait_ms"] == 8_000
+
+        # 3. 10 秒短冷却内重复调用 wake 被温和节流，不二次打穿 MaiGO
+        dup = await plugin.handle_minecraft_session(
+            reason="重复点一次",
+            action="wake",
+            group_id=WHITELIST_GROUP_ID,
+            stream_id=WHITELIST_STREAM_ID,
+        )
+        assert dup["success"] is True
+        assert dup.get("throttled") is True
+        assert len(client.command_calls) == 1
+
+        # 4. 冷却过后遇服务端拒绝（client_online / agent_offline）：如实返回失败原因，严禁谎称上号
+        clock.advance(12_000)
+        client.command_response = {
+            "ok": True,
+            "command_id": "cmd-mc-2",
+            "status": "rejected",
+            "outcome": "client_online",
+            "message": "真人客户端在线",
+        }
+        rej = await plugin.handle_minecraft_session(
+            reason="再试一次",
+            action="wake",
+            group_id=WHITELIST_GROUP_ID,
+            stream_id=WHITELIST_STREAM_ID,
+        )
+        assert rej["success"] is False
+        assert rej["outcome"] == "client_online"
+        assert "真人客户端" in rej["error"]
+
+        # 5. 服务端刷新回 active_game_sessions：不污染 active_sessions（不触发开播喊人），且群聊能感知她在玩 MC
+        client.context_by_vis["group"]["active_sessions"] = []
+        client.context_by_vis["group"]["active_game_sessions"] = [
+            {
+                "checkout_id": "chk-mc-1",
+                "branch_id": "maicraft",
+                "kind": "rehearsal",
+                "title": "Minecraft 服务端游玩",
+                "platform": "minecraft",
+            }
+        ]
+        client.context_by_vis["group"]["live_context"] = "你此刻正在 Minecraft 服务器里游玩（Minecraft 服务端游玩）。"
+        await plugin.refresh_once()
+        assert plugin._cache.active_sessions == []
+        assert len(plugin._cache.active_game_sessions) == 1
+        assert host.trigger_calls == []  # 绝不误触直播开播通知
+
+        base_items = [
+            {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+            {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前时刻指令"}]},
+        ]
+        planner_res = await plugin.inject_into_planner(
+            session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1
+        )
+        planner_text = "\n".join(p["text"] for it in planner_res["modified_kwargs"]["items"] for p in it["parts"])
+        assert "没有在运行 Minecraft 游戏客户端" not in planner_text
+        assert "正在 Minecraft 服务器里游玩" in planner_text
+
+        replyer_res = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="")
+        replyer_text = replyer_res["modified_kwargs"]["extra_prompt"]
+        assert "未运行 Minecraft 客户端" not in replyer_text
+        assert "正在 Minecraft 服务器里游玩" in replyer_text
+
+        # 6. 决定提前下线（action='sleep'）正常派发并回执 slept
+        client.command_response = {
+            "ok": True,
+            "command_id": "cmd-mc-3",
+            "status": "completed",
+            "outcome": "slept",
+            "message": "已下线",
+        }
+        slept = await plugin.handle_minecraft_session(
+            reason="玩累了先下线",
+            action="sleep",
+            group_id=WHITELIST_GROUP_ID,
+            stream_id=WHITELIST_STREAM_ID,
+        )
+        assert slept["success"] is True
+        assert slept["outcome"] == "slept"
+        assert "优雅下线" in slept["content"]
     finally:
         await plugin.on_unload()

@@ -54,6 +54,14 @@ class MaiGOClient(Protocol):
 
     async def post_sighting(self, payload: Dict[str, Any]) -> Dict[str, Any]: ...
 
+    async def dispatch_branch_command(
+        self,
+        target_branch: str,
+        payload: Dict[str, Any],
+        *,
+        timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]: ...
+
     async def close(self) -> None: ...
 
 
@@ -238,6 +246,31 @@ class HttpMaiGOClient:
             return dict(data) if isinstance(data, dict) else {}
         except httpx.HTTPError as exc:
             raise MaiGOClientError(f"向 MaiGO 上报见闻失败: {exc}") from exc
+
+    async def dispatch_branch_command(
+        self,
+        target_branch: str,
+        payload: Dict[str, Any],
+        *,
+        timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """向 MaiGO 跨端控制通道派发瞬时指令（如唤醒或休眠 Minecraft 服务端角色）并等待回执。"""
+        clean_target = (target_branch or "").strip().lower()
+        if not self._base_url or not clean_target:
+            raise MaiGOClientError("MaiGO 服务端地址或目标分支标识为空")
+        client = self._get_client()
+        req_timeout = max(1.0, timeout_ms / 1000.0) if timeout_ms is not None else max(self._timeout_s, 11.0)
+        try:
+            resp = await client.post(
+                f"/api/v1/branches/{clean_target}/commands",
+                json=payload,
+                timeout=req_timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return dict(data) if isinstance(data, dict) else {}
+        except httpx.HTTPError as exc:
+            raise MaiGOClientError(f"向 MaiGO 派发跨端控制指令失败 ({clean_target}): {exc}") from exc
 
     async def download_media(self, media_id: str) -> bytes:
         """从 MaiGO 拉取跨端临时中转图片的原始字节（JPEG/PNG）。"""

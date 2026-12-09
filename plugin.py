@@ -928,6 +928,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             end_hour=int(self.config.proactive_share.quiet_end_hour),
             tz_offset_hours=int(self.config.proactive_share.timezone_offset_hours),
         )
+        in_minecraft_game = bool(self._cache.active_game_sessions) or ("Minecraft 服务器里游玩" in cached.live_context)
         dynamic_text = format_dynamic_block(
             live_context=cached.live_context,
             actor_cards=actor_cards if self.config.injection.include_actor_cards else (),
@@ -938,6 +939,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             target_visibility=vis,
             is_quiet_hours=is_quiet and vis in ("group", "public"),
             is_offline_idle=(live_load is None and vis in ("group", "public")),
+            is_in_game_session=in_minecraft_game,
             suspend_offline_promises=(live_load is None and vis in ("group", "public")),
         )
         if self._embodied is not None and self.config.embodied.enabled:
@@ -1115,15 +1117,21 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             if topics_snippet:
                 snippets.append(topics_snippet)
 
+        in_minecraft_game = bool(self._cache.active_game_sessions) or ("Minecraft 服务器里游玩" in view.live_context)
         if (
             vis in ("group", "public")
             and live_load is None
             and "开直播" not in view.live_context
             and (snippets or self.config.embodied.enabled)
         ):
-            snippets.append(
-                "当前实机状态：未开播、未运行 Minecraft 客户端（勿说“现在还在玩”或许诺“等下截图”）。"
-            )
+            if in_minecraft_game:
+                snippets.append(
+                    "当前实机状态：未开播，但此刻正在 Minecraft 服务器里游玩（别说成没开游戏，也别误说成在开直播）。"
+                )
+            else:
+                snippets.append(
+                    "当前实机状态：未开播、未运行 Minecraft 客户端（勿说“现在还在玩”或许诺“等下截图”）。"
+                )
 
         if not snippets:
             return {"action": "continue"}
@@ -1428,6 +1436,178 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         return {"success": True, "live": False, "content": str(res.get("message") or "当前没有进行中的直播。")}
 
     @Tool(
+        "minecraft_session",
+        description=(
+            "当你自主决定现在上线进入 Minecraft 服务器一起玩（action='wake'），或决定让游戏内的角色提前下线休息（action='sleep'）时调用。"
+            "仅在你真的决定上号或下线时调用，不想去时无需调用直接婉拒；调用后会同步等待服务端真实执行结果返回，请严格按返回结果回复。"
+        ),
+        parameters=[
+            ToolParameterInfo(
+                name="reason",
+                param_type=ToolParamType.STRING,
+                description="简短说明本次决定上号或下线的缘由（上号时会作为游戏内角色刚进服的情境背景）",
+                required=True,
+            ),
+            ToolParameterInfo(
+                name="action",
+                param_type=ToolParamType.STRING,
+                description="动作：wake（上线进入 Minecraft 服务器，默认）或 sleep（让角色优雅下线休息）",
+                required=False,
+            ),
+            ToolParameterInfo(
+                name="requester",
+                param_type=ToolParamType.STRING,
+                description="邀请或当前对话者的可读称呼（不要填数字账号；留空自动取当前对话者）",
+                required=False,
+            ),
+        ],
+        visibility="visible",
+    )
+    async def handle_minecraft_session(
+        self,
+        reason: Any = "",
+        action: Any = "wake",
+        requester: Any = "",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """响应麦麦在 QQ 侧的自主决策，经 MaiGO 瞬时控制通道唤醒或休眠 Minecraft 服务端角色。"""
+        if not self.config.plugin.enabled or self._client is None:
+            return {"success": False, "error": "MaiGO 联动未启用，暂时无法控制 Minecraft 服务端角色上线。"}
+
+        clean_action = str(action or "wake").strip().lower()
+        if clean_action not in ("wake", "sleep"):
+            return {"success": False, "error": "action 参数仅支持 wake（上线）或 sleep（下线）。"}
+
+        clean_reason = " ".join(str(reason or "").split()).strip()
+        if not clean_reason:
+            clean_reason = "在 QQ 决定上线玩 Minecraft" if clean_action == "wake" else "在 QQ 决定先下线休息"
+
+        group_id = str(kwargs.get("group_id") or "").strip()
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "").strip()
+        is_private = kwargs.get("is_private") is True
+        if not group_id and stream_id and self._tracker is not None:
+            group_id = self._tracker.group_id_of(stream_id)
+            if not group_id:
+                resolved = await self._tracker.resolve_visibility(stream_id)
+                if resolved == "private":
+                    is_private = True
+
+        # 复用白名单群与私聊权限边界，防止非授权公开群随意拉起或踢下服务端角色
+        settings = self._relay_settings(self.config)
+        if group_id:
+            if settings.allowed_group_ids and group_id not in settings.allowed_group_ids:
+                return {
+                    "success": False,
+                    "error": "当前群未开启联动控制 Minecraft 上下线，请告诉对方现在没法从这个群直接上号。",
+                }
+            source_scope = f"group:{group_id}"
+        elif is_private:
+            if not settings.allow_private:
+                return {"success": False, "error": "当前私聊未开启联动控制 Minecraft 上下线。"}
+            source_scope = f"private:{stream_id}" if stream_id else ""
+        else:
+            source_scope = f"stream:{stream_id}" if stream_id else ""
+
+        # 短冷却防同轮重复触发两次 wake/sleep
+        now_ms = int(self._clock_ms())
+        cooldown_map = getattr(self, "_last_mc_command_ms", None)
+        if not isinstance(cooldown_map, dict):
+            cooldown_map = {}
+            self._last_mc_command_ms = cooldown_map
+        last_at = cooldown_map.get(clean_action, -100_000)
+        if now_ms - last_at < 10_000:
+            return {
+                "success": True,
+                "throttled": True,
+                "content": "刚才几秒内已经发过同类 Minecraft 上下线指令了，按刚才的结果正常答复即可，无需重复触发。",
+            }
+
+        req_name = str(requester or "").strip()
+        if not req_name and stream_id and self._tracker is not None:
+            req_name = self._tracker.last_inbound_actor_name(stream_id)
+
+        branch_id = (self.config.server.branch_id or "maibot").strip().lower()
+        payload: Dict[str, Any] = {
+            "source_branch": branch_id,
+            "action": clean_action,
+            "reason": clean_reason[:240],
+            "requester": req_name[:64],
+            "wait_ms": 8_000,
+            "ttl_ms": 30_000,
+            "payload": {"source_scope": source_scope},
+        }
+        try:
+            res = await self._client.dispatch_branch_command("maicraft", payload, timeout_ms=11_000)
+        except MaiGOClientError as exc:
+            self.ctx.logger.warning(f"minecraft_session({clean_action}) 派发失败: {exc}")
+            return {
+                "success": False,
+                "outcome": "maigo_unavailable",
+                "error": f"暂时连不上 MaiGO，没能通知 Minecraft 游戏端（{exc}），请如实说明现在连不上服。",
+            }
+
+        cooldown_map[clean_action] = now_ms
+        status = str(res.get("status") or "").strip().lower()
+        outcome = str(res.get("outcome") or "").strip().lower()
+        detail_msg = str(res.get("message") or "").strip()
+        self.ctx.logger.info(
+            f"minecraft_session({clean_action}) 执行回执：status={status}, outcome={outcome}, scope={source_scope}"
+        )
+
+        if outcome in ("woken", "already_online", "slept"):
+            self._spawn_background(self.refresh_once(), name="maigo_adapter.mc_cmd_refresh")
+
+        if status == "completed":
+            if outcome == "woken":
+                return {
+                    "success": True,
+                    "outcome": outcome,
+                    "content": (
+                        "已经成功登录进入 Minecraft 服务器啦（上号缘由已同步给游戏内的自己）。"
+                        "请自然告诉对方你已经进服了，之后玩累了会自己下线。"
+                    ),
+                }
+            if outcome == "already_online":
+                return {
+                    "success": True,
+                    "outcome": outcome,
+                    "content": "你本来就已经在 Minecraft 服务器里在线了，刚把对方的消息顺手转告给游戏内的自己。",
+                }
+            if outcome == "slept":
+                return {
+                    "success": True,
+                    "outcome": outcome,
+                    "content": "已经让 Minecraft 里的角色优雅下线休息，现已离开服务器。",
+                }
+            if outcome == "already_offline":
+                return {
+                    "success": True,
+                    "outcome": outcome,
+                    "content": "你本来就没在 Minecraft 服务器里在线，无需再次下线。",
+                }
+            return {
+                "success": True,
+                "outcome": outcome or "completed",
+                "content": detail_msg or "Minecraft 上下线指令已执行完成。",
+            }
+
+        # 被服务端护栏拒绝或游戏端离线超时：务必给出明确事实，严禁模型嘴硬说已经上号
+        outcome_hints = {
+            "client_online": "真人客户端此刻正在 Minecraft 服务器里在线，服务端角色不能顶号，请如实说明现在上不了号。",
+            "outside_allowed_window": "当前不在 Minecraft 服务端允许自动上线的时段内，这次没能上号，请如实说明。",
+            "low_tps": "Minecraft 服务器当前负载偏高（TPS 偏低），暂时不允许自动上线，请如实说明稍后再看。",
+            "server_offline": "现在连不上 Minecraft 服务端，暂时上不了号，请如实说明。",
+            "server_disabled": "Minecraft 服务端目前未开启服务端角色模式，暂时上不了号，请如实说明。",
+            "agent_offline": "Minecraft 游戏端常驻程序暂时没有响应（可能未启动或网络波动），这次没有上线成功，请如实说明。",
+        }
+        hint = outcome_hints.get(outcome) or (detail_msg or "这次没能完成 Minecraft 上下线操作，请如实告知对方。")
+        return {
+            "success": False,
+            "outcome": outcome or status or "rejected",
+            "error": hint,
+        }
+
+    @Tool(
         "lookup_unknown_topic",
         description=(
             "当你在群聊中遇到上方记忆与确定知识里没有具体背景的近期实事、离谱新闻、业内事故、特定典故、"
@@ -1669,6 +1849,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         if self.config.scope.sync_private:
             vis_list.append("private")
         merged_sessions: Dict[str, Dict[str, Any]] = {}
+        merged_game_sessions: Dict[str, Dict[str, Any]] = {}
         merged_outbound: Dict[int, Dict[str, Any]] = {}
         any_succeeded = False
         for vis in vis_list:
@@ -1685,6 +1866,9 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 for item in raw.get("active_sessions") or ():
                     if isinstance(item, dict) and item.get("checkout_id"):
                         merged_sessions[str(item["checkout_id"])] = dict(item)
+                for item in raw.get("active_game_sessions") or ():
+                    if isinstance(item, dict) and item.get("checkout_id"):
+                        merged_game_sessions[str(item["checkout_id"])] = dict(item)
                 for sig in raw.get("pending_outbound_signals") or ():
                     if isinstance(sig, dict) and sig.get("id"):
                         merged_outbound[int(sig["id"])] = dict(sig)
@@ -1696,6 +1880,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 self.ctx.logger.warning(f"后台刷新 MaiGO {vis} 上下文缓存失败（保留本地缓存）: {exc}")
         if any_succeeded:
             self._cache.set_active_sessions(list(merged_sessions.values()))
+            self._cache.set_active_game_sessions(list(merged_game_sessions.values()))
             self._maybe_start_backfill()
         if self._signal_dispatcher is not None and merged_outbound:
             ordered = [merged_outbound[k] for k in sorted(merged_outbound.keys())]
