@@ -424,6 +424,8 @@ async def test_lookup_unknown_topic_dispatches_to_hermes_research_with_dedup() -
         sent = client.posted_boards[0]
         assert sent["to"] == ["hermes_research"]
         assert sent["visibility"] == "group"
+        assert sent["actor_role"] == "system"
+        assert isinstance(sent["occurred_at_ms"], int)
         assert "司凤音乐是什么梗" in sent["summary"]
 
         # 2. 短时间内重复查同一个词 -> 命中 6 小时去重不重复发单
@@ -442,6 +444,17 @@ async def test_lookup_unknown_topic_dispatches_to_hermes_research_with_dedup() -
         clock.advance(180_000)
         res4 = await plugin.handle_lookup_unknown_topic(query="另一个新热梗")
         assert res4["success"] is True
+        assert len(client.posted_boards) == 2
+
+        # 5. 私聊调用查梗不得向 group 留言板派单（严防私聊语境泄露到群级共享面板）
+        clock.advance(180_000)
+        res_priv = await plugin.handle_lookup_unknown_topic(
+            query="私聊专属新名词",
+            context_hint="私聊刚提到的隐私背景",
+            is_private=True,
+        )
+        assert res_priv["success"] is True
+        assert res_priv.get("private_isolated") is True
         assert len(client.posted_boards) == 2
     finally:
         await plugin.on_unload()
@@ -507,5 +520,96 @@ async def test_proactive_reaction_rehearsal_and_silent_veto_rollback() -> None:
         ]
         await plugin.refresh_once()
         assert len(host.trigger_calls) == 2  # 已达 daily_limit=1 且无人回应锁真实保持生效
+    finally:
+        await plugin.on_unload()
+
+
+async def test_reply_header_stripped_echo_dedup_and_active_share_replyer_handoff() -> None:
+    """验证引用头/表情包噪声剥离、6 小时同群防复读，以及主动分享必带链接直达 Replyer 并于发出后清除。"""
+    host = FakeHost()
+    client = _BoardStubClient()
+    clock = ManualClock(_ts_ms(2026, 12, 9, 10, 0))
+    plugin = await _make_plugin(
+        host,
+        client,
+        clock,
+        allowed_groups=[WHITELIST_GROUP_ID],
+        min_delay_s=0,
+        max_delay_s=0,
+        daily_limit=3,
+    )
+    try:
+        # 1. 带 [回复了...] 与 [表情包: ...] 的连续发言不再让群画像抽成“麦麦 / 消息 / 回复”
+        for uid, txt in (
+            ("u1", "[回复了测试 bot 的消息: 上午在聊啥] [表情包: 震惊] @测试bot 最近迷上机械动力铁路了"),
+            ("u2", "[回复了测试 bot 的消息: 真的吗] [表情包: 期待] 机械动力铁路的蒸汽机车真酷"),
+            ("u1", "[回复了测试 bot 的消息: 是的] 机械动力铁路造起来挺上头"),
+        ):
+            await plugin.track_inbound_message(
+                message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, uid, txt)
+            )
+        topics = plugin._proactive_board.confident_topics_of(WHITELIST_GROUP_ID)
+        for noise_tok in ("麦麦", "消息", "回复", "表情", "表情包"):
+            assert noise_tok not in topics
+        assert any("机械动力" in tok or "铁路" in tok for tok in topics)
+
+        # 2. 本群 2 小时前已经聊过 AI短片《行吧》+ 同 BV 号 -> 口袋再收到《行吧》留言应直接判定已聊并丢弃，绝不重讲
+        await plugin.report_outbound_speech(
+            sent=True,
+            message={
+                "message_id": "self-echo-1",
+                "platform": "qq",
+                "session_id": WHITELIST_STREAM_ID,
+                "processed_plain_text": "刚才刷到AI短片《行吧》太乐了 https://www.bilibili.com/video/BV1demo998877",
+                "is_notify": False,
+                "message_info": {"user_info": {"user_id": "bot", "user_nickname": "测试bot"}},
+            },
+        )
+        clock.advance(20 * 60_000)
+        client.board_messages_by_vis["group"] = [
+            _board_msg(
+                701,
+                summary="AI短片《行吧》：猫卡墙中间的爆笑告白",
+                reaction="0:58 弹幕半渡击之",
+                url="https://www.bilibili.com/video/BV1demo998877",
+                title="AI短片《行吧》",
+                created_at_ms=clock(),
+            )
+        ]
+        await plugin.refresh_once()
+        assert host.trigger_calls == []
+        assert plugin._proactive_board.stash_size == 0
+
+        # 3. 来一条全新的离谱见闻 -> 触发主动分享时 prompt 强制留白四拍，且 Replyer 能拿到必带链接并在真实发出后清除
+        client.board_messages_by_vis["group"] = [
+            _board_msg(
+                702,
+                summary="虚构证书机构迁移脚本把私钥截断成首字节",
+                reaction="256种可能直接爆破下得了",
+                url="https://example.invalid/post/incident-99",
+                title="虚构弱私钥事故",
+                created_at_ms=clock(),
+            )
+        ]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+        intent = host.trigger_calls[0]["intent"]
+        assert "留白式真人搬运" in intent
+        assert "有链接必先甩链接" in intent
+        assert "严禁替群友梳理事件时间线" in intent
+
+        rep1 = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="")
+        rep1_txt = rep1["modified_kwargs"]["extra_prompt"]
+        assert "【本轮主动分享必带素材】" in rep1_txt
+        assert "https://example.invalid/post/incident-99" in rep1_txt
+        assert "256种可能直接爆破下得了" in rep1_txt
+
+        # 真实发出消息后，挂起的本轮主动分享素材应清零，不串扰下一轮普通回复
+        plugin._proactive_board.record_self_reply(
+            group_id=WHITELIST_GROUP_ID,
+            text="https://example.invalid/post/incident-99 256种可能直接爆破下得了",
+        )
+        rep2 = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="")
+        assert "【本轮主动分享必带素材】" not in rep2["modified_kwargs"]["extra_prompt"]
     finally:
         await plugin.on_unload()

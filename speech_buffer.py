@@ -46,6 +46,8 @@ _TRIVIAL_FILLERS: frozenset[str] = frozenset(
     }
 )
 _PUNCT_AND_SPACE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_MEDIA_PLACEHOLDER_RE = re.compile(r"\[(?:表情包|表情|图片|动画表情|闪传|文件|语音|视频)[^\]]*\]")
+_AT_MENTION_RE = re.compile(r"@\S+")
 
 
 def _default_now_ms() -> int:
@@ -76,11 +78,14 @@ def is_low_signal_outbound(
 
 
 def is_pre_recall_candidate_query(text: str) -> bool:
-    """判断入站消息是否值得触发自动跨端预召回（过滤指令与极短闲聊水词）。"""
+    """判断入站消息是否值得触发自动跨端预召回（过滤指令、纯表情包/媒体占位符与极短闲聊水词）。"""
     cleaned = " ".join((text or "").split()).strip()
     if not cleaned or cleaned.startswith(("/", "!", "！")):
         return False
-    core = _PUNCT_AND_SPACE_RE.sub("", cleaned).lower()
+    # 剥离表情包/图片等纯媒体标签及 @ 提及，避免单发表情包误触发跨端预召回；保留 [回复了...] 引用语境
+    stripped = _MEDIA_PLACEHOLDER_RE.sub(" ", cleaned)
+    stripped = _AT_MENTION_RE.sub(" ", stripped)
+    core = _PUNCT_AND_SPACE_RE.sub("", stripped).lower()
     if len(core) < 4:
         return False
     return core not in _TRIVIAL_FILLERS

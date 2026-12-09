@@ -19,9 +19,11 @@ from .context_cache import (
     SessionTracker,
     extract_plain_text,
     format_dynamic_block,
+    format_replyer_topics_snippet,
     format_schedule_reply_snippet,
     insert_dynamic_context_item,
     insert_stable_brief_item,
+    is_in_quiet_hours,
 )
 from .embodied_attention import (
     BiliVideoSearcher,
@@ -512,10 +514,10 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         )
         verbatim = extract_plain_text(message)
 
-        # 不管是否在冷启动或非白名单群，成功发出真实聊天后即更新单核忙碌节律、核销待确认分享并记录在播交代账本
+        # 不管是否在冷启动或非白名单群，成功发出真实聊天后即更新单核忙碌节律、核销待确认分享、登记防复读并记录在播交代账本
         if verbatim:
             if self._proactive_board is not None:
-                self._proactive_board.record_self_reply(group_id=gid)
+                self._proactive_board.record_self_reply(group_id=gid, text=verbatim)
             if self._embodied is not None and self._cache is not None and gid:
                 self._embodied.maybe_record_outbound_live_mention(
                     active_sessions=self._cache.active_sessions,
@@ -678,6 +680,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 payload = {
                     "idempotency_key": f"research:jargon:{digest}:{bucket}",
                     "branch_id": branch_id,
+                    "occurred_at_ms": now_ms,
+                    "actor_role": "system",
                     "to": [target_branch],
                     "kind": "browsed",
                     "visibility": "group",
@@ -812,6 +816,18 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 item_id=f"maigo-stable-brief-{vis}",
             )
         scope_candidates = self._tracker.context_scope_candidates(session_id, vis)
+        live_load = (
+            self._embodied.resolve_live_load(self._cache.active_sessions)
+            if self._embodied is not None
+            else None
+        )
+        now_ms = int(self._clock_ms())
+        is_quiet = is_in_quiet_hours(
+            now_ms,
+            start_hour=int(self.config.proactive_share.quiet_start_hour),
+            end_hour=int(self.config.proactive_share.quiet_end_hour),
+            tz_offset_hours=int(self.config.proactive_share.timezone_offset_hours),
+        )
         dynamic_text = format_dynamic_block(
             live_context=cached.live_context,
             actor_cards=actor_cards if self.config.injection.include_actor_cards else (),
@@ -820,9 +836,10 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             pre_recalled=pre_recalled,
             current_context_scopes=scope_candidates,
             target_visibility=vis,
+            is_quiet_hours=is_quiet and vis in ("group", "public"),
+            is_offline_idle=(live_load is None and vis in ("group", "public")),
         )
         if self._embodied is not None and self.config.embodied.enabled:
-            live_load = self._embodied.resolve_live_load(self._cache.active_sessions)
             embodied_hint = self._embodied.build_planner_embodied_hint(live_load, session_id=session_id)
             if embodied_hint:
                 dynamic_text = f"{dynamic_text}\n\n{embodied_hint}" if dynamic_text else embodied_hint
@@ -878,9 +895,13 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             if self._clock_ms() - ts_ms <= _PRE_RECALL_CACHE_TTL_MS and recalled_text:
                 snippets.append(f"相关跨端回忆：\n{recalled_text}")
 
+        live_load = (
+            self._embodied.resolve_live_load(self._cache.active_sessions)
+            if self._embodied is not None
+            else None
+        )
+        gid = self._tracker.group_id_of(session_id)
         if self._embodied is not None and self.config.embodied.enabled:
-            live_load = self._embodied.resolve_live_load(self._cache.active_sessions)
-            gid = self._tracker.group_id_of(session_id)
             embodied_reply_hint = self._embodied.build_replyer_embodied_hint(
                 live_load,
                 session_id=session_id,
@@ -888,6 +909,32 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             )
             if embodied_reply_hint:
                 snippets.append(embodied_reply_hint)
+
+        active_share = (
+            self._proactive_board.active_dispatched_share(session_id)
+            if self._proactive_board is not None
+            else None
+        )
+        topics_source = view.fresh_topics if self.config.injection.include_topics else ()
+        if topics_source or active_share is not None:
+            topics_snippet = format_replyer_topics_snippet(
+                topics_source,
+                current_context_scopes=self._tracker.context_scope_candidates(session_id, vis),
+                target_visibility=vis,
+                active_share=active_share,
+            )
+            if topics_snippet:
+                snippets.append(topics_snippet)
+
+        if (
+            vis in ("group", "public")
+            and live_load is None
+            and "开直播" not in view.live_context
+            and (snippets or self.config.embodied.enabled)
+        ):
+            snippets.append(
+                "当前实机状态：未开播、未运行 Minecraft 客户端（勿说“现在还在玩”或许诺“等下截图”）。"
+            )
 
         if not snippets:
             return {"action": "continue"}
@@ -1202,8 +1249,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         context_hint: Any = "",
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """先由 Hermes 现场联网返回事实摘要，同时将线索静默派给后台研究分身深度归档。"""
-        del kwargs
+        """先由 Hermes 现场联网返回事实摘要，同时在非私聊会话中将线索静默派给后台研究分身深度归档。"""
         if not self.config.plugin.enabled or not self.config.research.enabled or self._client is None:
             return {"success": False, "error": "后台静默查梗未启用"}
         clean_query = " ".join(str(query or "").split()).strip()[:80]
@@ -1211,12 +1257,17 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             return {"success": False, "error": "请给出至少 2 个字的查询词、实事线索或梗句式"}
         clean_hint = " ".join(str(context_hint or "").split()).strip()[:120]
 
+        is_private = kwargs.get("is_private") is True
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "").strip()
+        if not is_private and stream_id and self._tracker is not None:
+            is_private = (await self._tracker.resolve_visibility(stream_id)) == "private"
+
         # 1. 优先由同机 Hermes 搜索后端现场核实，保证当轮直接拿到实事依据（不盲猜硬接）
         live_res: Dict[str, Any] = {"available": False, "found": False, "items": [], "content": ""}
         if self.config.research.live_search_enabled and self._hermes_searcher is not None:
             live_res = await self._hermes_searcher.search(clean_query)
 
-        # 2. 按原有去重与冷却策略异步委托后台 Hermes 分身深度整理沉淀进 MaiGO 见闻库
+        # 2. 仅在非私聊场合下按去重与冷却策略异步委托后台 Hermes 分身沉淀进 MaiGO 见闻库，严防私聊语境写入 group 留言板
         now_ms = int(self._clock_ms())
         dedup_key = clean_query.lower()
         dedup_win = max(0, int(self.config.research.dedup_window_ms))
@@ -1229,7 +1280,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         board_msg_id: Any = None
         board_ok = False
         board_error = ""
-        if not is_deduplicated and not is_throttled:
+        if not is_private and not is_deduplicated and not is_throttled:
             target_branch = (self.config.research.target_branch or "hermes_research").strip().lower()
             branch_id = (self.config.server.branch_id or "maibot").strip().lower()
             digest = hashlib.sha1(dedup_key.encode("utf-8")).hexdigest()[:10]
@@ -1237,6 +1288,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             payload = {
                 "idempotency_key": f"research:{digest}:{bucket}",
                 "branch_id": branch_id,
+                "occurred_at_ms": now_ms,
+                "actor_role": "system",
                 "to": [target_branch],
                 "kind": "browsed",
                 "visibility": "group",
@@ -1278,6 +1331,19 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             if is_throttled:
                 out["throttled"] = True
             return out
+
+        if is_private:
+            return {
+                "success": True,
+                "live_searched": False,
+                "found": False,
+                "private_isolated": True,
+                "results": [],
+                "content": (
+                    f"刚才通过 Hermes 现场检索「{clean_query}」暂时没搜到确切报道（私聊会话已跳过跨端留言板归档）。"
+                    "请如实表示自己没刷到具体背景或顺口问问对方是怎么回事，切勿凭字面硬猜敷衍。"
+                ),
+            }
 
         if live_res.get("available") and not live_res.get("throttled"):
             if not is_deduplicated and not is_throttled and not board_ok:

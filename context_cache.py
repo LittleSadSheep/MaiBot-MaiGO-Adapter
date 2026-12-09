@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -19,6 +19,23 @@ _FORGET_KEYWORDS = ("忘了我", "忘掉我")
 
 def _default_now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def is_in_quiet_hours(
+    ts_ms: int,
+    *,
+    start_hour: int,
+    end_hour: int,
+    tz_offset_hours: int = 8,
+) -> bool:
+    """判断给定毫秒时间戳在本地作息时区下是否处于深夜免打扰时段。"""
+    if start_hour == end_hour:
+        return False
+    tz = timezone(timedelta(hours=tz_offset_hours))
+    hour = datetime.fromtimestamp(ts_ms / 1000.0, tz=tz).hour
+    if start_hour < end_hour:
+        return start_hour <= hour < end_hour
+    return hour >= start_hour or hour < end_hour
 
 
 def extract_plain_text(message: Dict[str, Any]) -> str:
@@ -618,9 +635,20 @@ def format_dynamic_block(
     pre_recalled: str = "",
     current_context_scopes: Sequence[str] = (),
     target_visibility: str = "group",
+    is_quiet_hours: bool = False,
+    is_offline_idle: bool = False,
 ) -> str:
-    """将快层动态信息、多维见闻与高置信度预召回细节格式化为防串话、防串视角、防串群的参考块。"""
+    """将快层动态信息、实机在播/离线状态、作息约束、多维见闻与高置信度预召回格式化为参考块。"""
     sections: List[str] = []
+    if is_offline_idle and "开直播" not in live_context:
+        sections.append(
+            "【当前实机状态】你此刻没有在开直播，也没有在运行 Minecraft 游戏客户端"
+            "（被问到“现在在玩吗/在播吗”时如实说现在没开游戏，切勿嘴硬说还在玩或当场许诺马上截图）。"
+        )
+    if is_quiet_hours:
+        sections.append(
+            "【深夜静默约束】当前是深夜休息时段：除非群友刚刚直接点名问你，否则不要主动抛新话题或分享外界见闻，简短接完即安静 wait。"
+        )
     if live_context.strip():
         sections.append(f"当前动态与刚发生的跨端事件：\n{live_context.strip()}")
     if pre_recalled.strip():
@@ -640,7 +668,8 @@ def format_dynamic_block(
     if fresh_topics:
         vis_low = (target_visibility or "group").strip().lower()
         tlines = [
-            "近期可顺手聊聊的新鲜见闻与听说过的事（注意：外界资讯和群友近况并非你本人的日程或亲身参与，传闻切勿当官宣说）："
+            "近期见闻存货（仅作群友提起时被动接茬或确认链接使用；对方只发表情包收尾、上一条没人接话冷场或深夜时段时，"
+            "严禁强行拐弯抛新话题、严禁冷场后追发长段技术补充或乱 @ 无关群友；若提起带链接的视频/新闻务必先甩出完整链接，只点 1 个最离谱槽点配短吐槽+表情包，不写百科摘要）："
         ]
         added_topics = 0
         for topic in fresh_topics:
@@ -755,3 +784,69 @@ def format_schedule_reply_snippet(
         f"近期已定日程（{range_text}及预告；未列出的日期与活动均未定档，被问到时如实说还没定好，不自行定档）："
         + "；".join(items_text)
     )
+
+
+def format_replyer_topics_snippet(
+    fresh_topics: Sequence[Dict[str, Any]],
+    *,
+    current_context_scopes: Sequence[str] = (),
+    target_visibility: str = "group",
+    active_share: Any = None,
+) -> str:
+    """为 Replyer 拼装紧凑的见闻核对卡与本轮主动分享原链接，解决只给 Planner 导致 Replyer 脑补错作品或吞链接的问题。
+
+    触发条件：``inject_into_replyer`` 生成回复提示时调用；
+    处理顺序：若存在刚触发的主动分享先输出必带链接与槽点 -> 严格沿用 ``peer``/``rumor`` 隔离规则筛选最多 4 条近期见闻
+    -> 附 1 行留白表达铁律（先发链接 + 1~2 句短吐槽/热评原话 + 顺手表情包，绝不替群友写百科说明书）。
+    """
+    lines: List[str] = []
+    if active_share is not None:
+        share_links = [
+            str(lk.get("url") or "").strip()
+            for lk in (getattr(active_share, "links", None) or ())
+            if isinstance(lk, dict) and str(lk.get("url") or "").strip().startswith(("http://", "https://"))
+        ]
+        share_summary = str(getattr(active_share, "summary", "") or "").strip()[:100]
+        share_react = str(getattr(active_share, "reaction", "") or "").strip()[:100]
+        link_txt = f" 必带链接：{' '.join(share_links[:2])}" if share_links else ""
+        react_txt = f" 槽点/原句：{share_react}" if share_react else ""
+        if share_summary or link_txt:
+            lines.append(
+                f"【本轮主动分享必带素材】{share_summary}{react_txt}{link_txt}"
+                "（务必把链接发出来 + 1~2句短吐槽/热评原话 + 顺手配表情包，留白让大家自己点开看，严禁长篇概括！）"
+            )
+
+    vis_low = (target_visibility or "group").strip().lower()
+    topic_lines: List[str] = []
+    for topic in fresh_topics:
+        if len(topic_lines) >= 4:
+            break
+        if not isinstance(topic, dict):
+            continue
+        scope_type = str(topic.get("scope_type") or "world").strip().lower()
+        epistemic = str(topic.get("epistemic") or "confirmed").strip().lower()
+        origin_scope = str(topic.get("origin_scope") or "").strip()
+        if scope_type == "peer":
+            if vis_low == "public":
+                continue
+            if origin_scope and not _scope_matches_any(origin_scope, current_context_scopes):
+                continue
+        if epistemic == "rumor" and vis_low == "public":
+            continue
+        title = " ".join(str(topic.get("title") or "").split()).strip()
+        if not title:
+            continue
+        raw_point = str(topic.get("reaction") or topic.get("summary") or "").strip()
+        short_point = " ".join(raw_point.split()).strip()[:64]
+        topic_vis = str(topic.get("visibility") or "public").strip().lower()
+        src_url = " ".join(str(topic.get("source_url") or "").split()).strip()
+        url_part = f" 链接：{src_url}" if (topic_vis != "private" and src_url.startswith(("http://", "https://"))) else ""
+        point_part = f"（槽点：{short_point}）" if short_point and short_point != title else ""
+        topic_lines.append(f"- {title}{point_part}{url_part}")
+
+    if topic_lines:
+        lines.append(
+            "【见闻原题与链接核对（若本次提及下列内容，严禁篡改作品名称、必须带上对应链接，且只说1~2句短吐槽/单个槽点+表情包，勿写长科普）】\n"
+            + "\n".join(topic_lines)
+        )
+    return "\n".join(lines)

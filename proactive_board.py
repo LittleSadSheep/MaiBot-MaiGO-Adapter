@@ -38,10 +38,20 @@ _PROFILE_WINDOW_MS = 24 * 60 * 60 * 1000
 _LIVE_STALE_DEFAULT_MS = 180_000
 _DEFAULT_VETO_TIMEOUT_MS = 90_000
 _VETO_LIGHT_BACKOFF_MS = 10 * 60 * 1000
+_SELF_ECHO_WINDOW_MS = 6 * 60 * 60 * 1000
+_MAX_RECENT_SELF_TEXTS = 12
+_MAX_PERSISTED_SELF_TEXTS = 10
 
 # 提取英文技术词与连续中文片段，再对中文片段做去虚词 2~4 字滑窗切分以精准匹配无空格中文聊天
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+#.-]{1,23}")
 _ZH_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_REPLY_HEADER_RE = re.compile(r"\[回复了[^\]]*\]")
+_MEDIA_TAG_RE = re.compile(r"\[(?:表情包|表情|图片|动画表情|闪传|文件|语音|视频)[^\]]*\]")
+_AT_MENTION_RE = re.compile(r"@\S+")
+_LONG_DIGIT_RE = re.compile(r"\d{6,}")
+_HTTP_URL_RE = re.compile(r"https?://[^\s\u4e00-\u9fff]+")
+_BV_RE = re.compile(r"\bbv[0-9a-zA-Z]{6,16}\b", re.IGNORECASE)
+_BOOK_TITLE_RE = re.compile(r"《([^》]{2,24})》")
 # 含这些高频虚词/助词/代词的边界不适合作为独立话题核心词
 _ZH_FUNC_CHARS = frozenset("的了是在我你他她它也都要就会很把被给让对和与及跟或但而却又还再才只就这那哪谁吗呢吧啊呀哇哦嗯哈草个些")
 _STOPWORDS = frozenset(
@@ -94,6 +104,15 @@ _STOPWORDS = frozenset(
         "方面",
         "时候",
         "东西",
+        "消息",
+        "回复",
+        "表情",
+        "表情包",
+        "图片",
+        "链接",
+        "群友",
+        "粉丝",
+        "麦麦",
     }
 )
 # 含明显反串、阴阳怪气或玩梗标记的句子不计入群画像统计，防止误把反串当真心话
@@ -120,19 +139,22 @@ def _default_rand_int(lo: int, hi: int) -> int:
 
 
 def _extract_tokens(text: str) -> List[str]:
-    """抽取用于中文无空格聊天话题撞车与群画像统计的标准化关键词（英文词 + 去虚词 2~4 字中文滑窗）。"""
+    """抽取用于中文无空格聊天话题撞车与群画像统计的标准化关键词（先剥离引用头/表情包/@提及）。"""
     if not text:
         return []
+    cleaned = _REPLY_HEADER_RE.sub(" ", text)
+    cleaned = _MEDIA_TAG_RE.sub(" ", cleaned)
+    cleaned = _AT_MENTION_RE.sub(" ", cleaned)
     out: List[str] = []
     seen: set[str] = set()
 
-    for m in _ASCII_TOKEN_RE.findall(text):
+    for m in _ASCII_TOKEN_RE.findall(cleaned):
         tok = m.strip().lower()
         if len(tok) >= 2 and tok not in _STOPWORDS and not tok.isdigit() and tok not in seen:
             seen.add(tok)
             out.append(tok)
 
-    for run in _ZH_RUN_RE.findall(text):
+    for run in _ZH_RUN_RE.findall(cleaned):
         # 按虚词切开连续中文块，避免把“的/了/在/我”等粘进话题词里
         segs = [s for s in re.split(f"[{re.escape(''.join(_ZH_FUNC_CHARS))}]", run) if len(s) >= 2]
         for seg in segs:
@@ -147,6 +169,28 @@ def _extract_tokens(text: str) -> List[str]:
                     seen.add(gram)
                     out.append(gram)
     return out
+
+
+def _sanitize_self_echo_text(text: str) -> str:
+    """清洗自身出站文本用于同群 6 小时防复读比对：保留公开链接与 BV 号，剥离 @ 提及与长数字账号。"""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        return ""
+    held_tokens: List[str] = []
+
+    def _hold(match: re.Match[str]) -> str:
+        idx = len(held_tokens)
+        held_tokens.append(match.group(0))
+        return f"__KEEP_TOK_{idx}__"
+
+    clean = _HTTP_URL_RE.sub(_hold, clean)
+    clean = _BV_RE.sub(_hold, clean)
+    clean = _AT_MENTION_RE.sub(" ", clean)
+    clean = _MEDIA_TAG_RE.sub(" ", clean)
+    clean = _LONG_DIGIT_RE.sub(" ", clean)
+    for idx, val in enumerate(held_tokens):
+        clean = clean.replace(f"__KEEP_TOK_{idx}__", val)
+    return " ".join(clean.split()).strip()[:200]
 
 
 def _looks_sarcastic(text: str) -> bool:
@@ -287,7 +331,7 @@ class StashedBoardShare:
 
 @dataclass
 class GroupRuntimeState:
-    """单个白名单群的实时气氛、冷却、无人回应计数与高置信度滚动主题。"""
+    """单个白名单群的实时气氛、冷却、无人回应计数、近期出站摘要与高置信度滚动主题。"""
 
     last_human_ms: int = 0
     last_shared_ms: int = 0
@@ -295,6 +339,8 @@ class GroupRuntimeState:
     confident_topics: List[str] = field(default_factory=list)
     # 近期真人消息仅在内存窗口滚动保存，不落盘原文，防止无谓堆积群聊记录
     recent_messages: List[Tuple[int, str, str]] = field(default_factory=list)
+    # 近期本群麦麦出站发言脱敏摘要（仅留 6 小时内话题关键词与公开链接，用于同群防复读）
+    recent_self_texts: List[Tuple[int, str]] = field(default_factory=list)
 
     def to_persisted_dict(self) -> Dict[str, Any]:
         return {
@@ -302,15 +348,27 @@ class GroupRuntimeState:
             "last_shared_ms": self.last_shared_ms,
             "unanswered_shares": self.unanswered_shares,
             "confident_topics": list(self.confident_topics),
+            "recent_self_texts": [[ts, txt] for ts, txt in self.recent_self_texts[-_MAX_PERSISTED_SELF_TEXTS:]],
         }
 
     @classmethod
     def from_persisted_dict(cls, data: Dict[str, Any]) -> "GroupRuntimeState":
+        parsed_self: List[Tuple[int, str]] = []
+        for entry in (data.get("recent_self_texts") or ()):
+            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                try:
+                    ts = int(entry[0])
+                except (TypeError, ValueError):
+                    continue
+                txt = str(entry[1] or "").strip()
+                if txt:
+                    parsed_self.append((ts, txt[:200]))
         return cls(
             last_human_ms=int(data.get("last_human_ms") or 0),
             last_shared_ms=int(data.get("last_shared_ms") or 0),
             unanswered_shares=max(0, int(data.get("unanswered_shares") or 0)),
             confident_topics=[str(x) for x in (data.get("confident_topics") or ()) if str(x).strip()][:8],
+            recent_self_texts=parsed_self[-_MAX_PERSISTED_SELF_TEXTS:],
         )
 
 
@@ -343,6 +401,7 @@ class ProactiveBoardDispatcher:
         self._daily_count: int = 0
         self._self_reply_times_ms: List[int] = []
         self._pending_checks: List[PendingShareCheck] = []
+        self._dispatched_by_stream: Dict[str, Tuple[int, str, StashedBoardShare]] = {}
 
     def update_settings(self, settings: ProactiveShareSettings) -> None:
         self._settings = settings
@@ -478,18 +537,53 @@ class ProactiveBoardDispatcher:
         if was_locked:
             self.save()
 
-    def record_self_reply(self, *, group_id: str = "") -> None:
-        """记录麦麦自身发出聊天回复的时间，并核销对应群待确认的主动分享记录。"""
+    def record_self_reply(self, *, group_id: str = "", text: str = "") -> None:
+        """记录麦麦自身发出聊天回复的时间与本群出站要点，并核销对应群待确认的主动分享记录。"""
         now_ms = int(self._clock_ms())
         self._self_reply_times_ms.append(now_ms)
         cutoff = now_ms - max(self._settings.self_busy_window_ms, 60_000)
         self._self_reply_times_ms = [t for t in self._self_reply_times_ms if t >= cutoff][-16:]
         gid = (group_id or "").strip()
+        need_save = False
         if gid and self._pending_checks:
             before = len(self._pending_checks)
             self._pending_checks = [chk for chk in self._pending_checks if chk.group_id != gid]
             if len(self._pending_checks) != before:
-                self.save()
+                need_save = True
+        if gid and self._dispatched_by_stream:
+            stale_streams = [sid for sid, (_ts, dg, _sh) in self._dispatched_by_stream.items() if dg == gid]
+            for sid in stale_streams:
+                self._dispatched_by_stream.pop(sid, None)
+        clean_echo = _sanitize_self_echo_text(text) if gid and text else ""
+        if gid and clean_echo:
+            st = self._group_state(gid)
+            echo_cutoff = now_ms - _SELF_ECHO_WINDOW_MS
+            st.recent_self_texts = [item for item in st.recent_self_texts if item[0] >= echo_cutoff]
+            st.recent_self_texts.append((now_ms, clean_echo))
+            if len(st.recent_self_texts) > _MAX_RECENT_SELF_TEXTS:
+                del st.recent_self_texts[:-_MAX_RECENT_SELF_TEXTS]
+            need_save = True
+        if need_save:
+            self.save()
+
+    def active_dispatched_share(
+        self,
+        stream_id: str,
+        *,
+        within_ms: int = _DEFAULT_VETO_TIMEOUT_MS,
+    ) -> Optional[StashedBoardShare]:
+        """返回刚向指定会话触发且尚未发出的主动分享素材，供 Replyer 拿到完整链接与槽点。"""
+        sid = (stream_id or "").strip()
+        if not sid:
+            return None
+        entry = self._dispatched_by_stream.get(sid)
+        if entry is None:
+            return None
+        triggered_ms, _gid, share = entry
+        if int(self._clock_ms()) - triggered_ms > max(1_000, int(within_ms)):
+            self._dispatched_by_stream.pop(sid, None)
+            return None
+        return share
 
     def _reconcile_vetoed_shares(self, now_ms: int) -> bool:
         """超时未检测到出站发言的触发判定为 Maisaka 静默否决：回滚每日额度、无人回应锁与重冷却。"""
@@ -623,6 +717,46 @@ class ProactiveBoardDispatcher:
             self.save()
         return added
 
+    def _group_recently_discussed_share(
+        self,
+        st: GroupRuntimeState,
+        share: StashedBoardShare,
+        now_ms: int,
+    ) -> bool:
+        """判断麦麦 6 小时内是否已在本群聊过同一视频/链接或《作品名》，防止同群重讲一遍。"""
+        cutoff = now_ms - _SELF_ECHO_WINDOW_MS
+        recent_texts = [txt for ts, txt in st.recent_self_texts if ts >= cutoff and txt]
+        if not recent_texts:
+            return False
+        recent_joined = " ".join(recent_texts)
+        recent_low = recent_joined.lower()
+
+        # 1. URL 或 BV 号命中
+        recent_bvs = {bv.lower() for bv in _BV_RE.findall(recent_joined)}
+        for lk in share.links:
+            url = (lk.get("url") or "").strip().rstrip("/").lower()
+            if url and url in recent_low:
+                return True
+            for bv in _BV_RE.findall(url):
+                if bv.lower() in recent_bvs:
+                    return True
+
+        # 2. 《作品名》命中（如早上刚在群里提过《行吧》）
+        title_blob = f"{share.summary} {' '.join(lk.get('title', '') for lk in share.links)}"
+        recent_titles = {t.strip().lower() for t in _BOOK_TITLE_RE.findall(recent_joined) if t.strip()}
+        for work in _BOOK_TITLE_RE.findall(title_blob):
+            w_low = work.strip().lower()
+            if w_low and (w_low in recent_titles or w_low in recent_low):
+                return True
+
+        # 3. 主题核心词高度重合（至少命中 3 个去噪 2~4 字词）
+        share_toks = set(_extract_tokens(title_blob))
+        if len(share_toks) >= 3:
+            recent_toks = set(_extract_tokens(recent_joined))
+            if len(share_toks & recent_toks) >= 3:
+                return True
+        return False
+
     def _score_group_for_share(
         self,
         group_id: str,
@@ -635,8 +769,10 @@ class ProactiveBoardDispatcher:
         # 护栏 1：无人回应锁死，绝不连着自说自话
         if st.unanswered_shares >= self._settings.unanswered_lock_limit:
             return None
-        # 护栏 2：单群冷却
+        # 护栏 2：单群冷却与 6 小时同群防复读
         if st.last_shared_ms > 0 and now_ms - st.last_shared_ms < self._settings.group_cooldown_ms:
+            return None
+        if self._group_recently_discussed_share(st, share, now_ms):
             return None
 
         share_tokens = set(
@@ -714,14 +850,16 @@ class ProactiveBoardDispatcher:
         return (
             f"你刚才空闲刷{where}时顺手看到一个挺有意思的内容：{share.summary}{react_line}{link_block}\n"
             f"{scene_hint}{profile_line}{rehearsal_block}\n"
-            "【表达与把关要求】\n"
-            "1. 先看一眼上面最近的真实群聊记录与此刻在场活跃群友的说话基调，做一次迅速的反应预演：\n"
-            "   想想眼前这几个人看到这东西大概会怎么接话、会不会乐一下；如果觉得接不上话冷场概率大、"
-            "大家正在严肃讨论正事、有人在反串阴阳或踩到此刻在场群友的雷区，就直接跳过什么都不发，千万别硬插话；\n"
-            "2. 如果决定发，像真人随手搬运一样，**完全不必绞尽脑汁硬想精彩评语**：\n"
-            "   - 可以直接复述里面的名场面原句/热评原话 + 甩出原始链接，或者就极短一两句随口吐槽 + 链接；\n"
-            "   - 如果正好自然联想到你记忆里的旧梗或群里常玩的梗，可以顺手跨梗接一下（想不到千万别硬凑）；\n"
-            "   - 不要照抄摘要、不要装新闻播报机、也不要发封面图。"
+            "【表达与把关要求（留白式真人搬运）】\n"
+            "1. 先扫一眼上面最近群聊氛围做一次反应预演：如果觉得接不上话冷场概率大、"
+            "大家正在严肃讨论正事、有人在反串阴阳或踩到在场群友雷区，就直接跳过什么都不发，千万别硬插话；\n"
+            "2. 如果决定发，按真实人类搬屎节奏出招（**越短越自然，绝不写百科说明书**）：\n"
+            "   - **有链接必先甩链接**：如果上面给了原始链接，必须把完整链接发出来，绝不能只口述内容不带链接；\n"
+            "   - **1~2 句短吐槽 + 单一最抓人槽点**：可以直接复述名场面原句/热评原话 + 链接，"
+            "或者先甩一句带情绪的定性吐槽（例如“难绷，以防你不知道XX有多草台班子”），最多再挑 1 个最反常识的数字/槽点补一嘴"
+            "（例如“256种可能直接爆破下得了”）；若自然想到旧梗可顺手跨梗接一下；\n"
+            "   - **刻意留白让大家自己看**：严禁替群友梳理事件时间线、技术原理全过程和结局（留给大家自己点链接看）；\n"
+            "   - **顺手配个表情包**：情绪贴合时可以顺手附带一个吐槽/憋笑类表情包；不要照抄摘要、不要装新闻播报机、也不要发封面图。"
         )
 
     async def _resolve_group_to_stream(self, group_id: str) -> Optional[str]:
@@ -798,7 +936,14 @@ class ProactiveBoardDispatcher:
                     best_choice = (score, gid, mode, topics)
 
             if best_choice is None:
-                # 所有候选群此刻都在忙/冷却/锁定 -> 继续留在口袋暂缓等待合适氛围
+                # 所有允许群近期都已经聊过同链接/同作品时，直接视为已消化丢弃，避免 5 小时后再刷出来重发
+                if all(self._group_recently_discussed_share(self._group_state(gid), share, now_ms) for gid in allowed_groups):
+                    self._logger.info(
+                        f"主动分享素材（board_msg=#{share.message_id}）近 6 小时已在目标群聊过，跳过不再重复搬运"
+                    )
+                    dirty = True
+                    continue
+                # 否则继续留在口袋暂缓等待合适氛围
                 remaining.append(share)
                 continue
 
@@ -851,6 +996,7 @@ class ProactiveBoardDispatcher:
                         expires_check_ms=now_ms + max(1_000, int(self._settings.veto_timeout_ms)),
                     )
                 )
+                self._dispatched_by_stream[stream_id] = (now_ms, chosen_gid, share)
                 sent_this_tick = True
                 dispatched.append((share.message_id, chosen_gid))
                 self._logger.info(

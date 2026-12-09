@@ -551,6 +551,22 @@ async def test_recall_life_tool_and_real_http_loopback_server() -> None:
             self.end_headers()
             self.wfile.write(raw)
 
+        def do_POST(self) -> None:
+            auth = self.headers.get("Authorization", "")
+            if auth != "Bearer real-tok":
+                self._write_json(401, {"detail": "bad token"})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            parsed = urlparse(self.path)
+            server_hits.append(f"POST:{parsed.path}")
+            if parsed.path == "/api/v1/board/messages":
+                assert isinstance(body.get("occurred_at_ms"), int)
+                assert body.get("actor_role") == "system"
+                self._write_json(200, {"ok": True, "message_id": 77, "event_id": 88, "deduplicated": False})
+                return
+            self._write_json(404, {"detail": "not found"})
+
         def do_GET(self) -> None:
             auth = self.headers.get("Authorization", "")
             if auth != "Bearer real-tok":
@@ -604,6 +620,25 @@ async def test_recall_life_tool_and_real_http_loopback_server() -> None:
         # 刷新走通真实 /api/v1/views/context
         await plugin.refresh_once()
         assert plugin._cache is not None and plugin._cache.view_of("group").stable_brief == "环回测试简报"
+
+        # 静默查梗派单必须命中正确的 /api/v1/board/messages（非旧误路径 /api/v1/board）且携带必填字段
+        assert plugin._hermes_searcher is not None
+        plugin._hermes_searcher.update_settings(
+            enabled=False,
+            hermes_bin="",
+            subscriptions_config_path="",
+            proxy_url="",
+            timeout_ms=5_000,
+            cooldown_ms=0,
+        )
+        board_res = await plugin.handle_lookup_unknown_topic(
+            query="环回验证新路径",
+            context_hint="群聊提问",
+            group_id=WHITELIST_GROUP_ID,
+        )
+        assert board_res["success"] is True
+        assert board_res.get("board_message_id") == 77
+        assert "POST:/api/v1/board/messages" in server_hits
     finally:
         await plugin.on_unload()
         server.shutdown()

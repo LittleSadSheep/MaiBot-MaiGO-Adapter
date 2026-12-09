@@ -182,3 +182,74 @@ async def test_planner_auto_prerecall_routing_note_and_thin_replyer_injection() 
         assert client.recall_calls[-1]["branch_id"] == "maibot"
     finally:
         await plugin.on_unload()
+
+
+async def test_pre_recall_skips_pure_emoji_and_replyer_gets_links_and_offline_state() -> None:
+    """验证纯表情包/纯媒体不触发预召回、引用回复正问仍触发，且 Replyer 能拿到见闻原题链接与未开播状态。"""
+    is_pre_recall_candidate_query = plugin_mod.is_pre_recall_candidate_query
+
+    assert is_pre_recall_candidate_query("[表情包: 世界观+1,震惊,无语,吐槽,无奈]") is False
+    assert is_pre_recall_candidate_query("@麦麦 [图片]") is False
+    assert is_pre_recall_candidate_query("[回复了麦麦的消息: 刚才聊到抽象短片] 视频链接发来看看") is True
+
+    host = FakeHost()
+    clock = ManualClock()
+    client = _StubMaiGOClient()
+    client.context_by_vis["group"]["fresh_topics"] = [
+        {
+            "id": 21,
+            "title": "独眼食人魔考古短片",
+            "summary": "把游戏怪物当古代遗骸考古",
+            "reaction": "弹幕《瓦是一个生物》笑死",
+            "scope_type": "world",
+            "epistemic": "confirmed",
+            "source_platform": "bilibili",
+            "source_url": "https://www.bilibili.com/video/BV1demo777888",
+            "visibility": "public",
+        },
+        {
+            "id": 22,
+            "title": "他群友近况",
+            "summary": "别的群的私密八卦",
+            "scope_type": "peer",
+            "epistemic": "confirmed",
+            "origin_scope": "group:other-stream-999",
+            "visibility": "group",
+        },
+    ]
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: client, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config()
+    await plugin.on_load()
+
+    try:
+        # 1. 入站纯表情包 -> 规划前置不应浪费一次 recall_life 请求
+        await plugin.track_inbound_message(
+            message=_inbound_msg(
+                session_id=WHITELIST_STREAM_ID,
+                user_id="10001",
+                nickname="测试群友甲",
+                text="[表情包: 世界观+1,震惊,无语,吐槽,无奈]",
+                group_id=WHITELIST_GROUP_ID,
+                group_name=WHITELIST_GROUP_NAME,
+            )
+        )
+        items: List[Dict[str, Any]] = [
+            {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+            {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前时刻指令"}]},
+        ]
+        plan_res = await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=items, item_schema_version=1)
+        assert client.recall_calls == []
+        plan_dyn = plan_res["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+        assert "【当前实机状态】你此刻没有在开直播，也没有在运行 Minecraft 游戏客户端" in plan_dyn
+
+        # 2. Replyer 前置同步收到见闻原标题与链接，严格隔离外群 peer，并附未开播/未运行客户端状态
+        rep_res = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="")
+        extra = rep_res["modified_kwargs"]["extra_prompt"]
+        assert "独眼食人魔考古短片" in extra
+        assert "https://www.bilibili.com/video/BV1demo777888" in extra
+        assert "他群友近况" not in extra
+        assert "未开播、未运行 Minecraft 客户端" in extra
+        assert "在B站刷到手工粘土视频" not in extra
+    finally:
+        await plugin.on_unload()

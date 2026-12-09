@@ -219,7 +219,7 @@ class HttpMaiGOClient:
             raise MaiGOClientError("MaiGO 服务端地址未配置")
         client = self._get_client()
         try:
-            resp = await client.post("/api/v1/board", json=payload)
+            resp = await client.post("/api/v1/board/messages", json=payload)
             resp.raise_for_status()
             data = resp.json()
             return dict(data) if isinstance(data, dict) else {}
