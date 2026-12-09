@@ -114,7 +114,9 @@ class SessionTracker:
         self._last_inbound_summary: Dict[str, str] = {}
         self._last_inbound_raw: Dict[str, str] = {}
         self._last_inbound_seq: Dict[str, int] = {}
+        self._last_all_inbound_seq: Dict[str, int] = {}
         self._inbound_counter = 0
+        self._all_inbound_counter = 0
         self.update_settings(
             platform=platform,
             group_ids=group_ids,
@@ -171,6 +173,9 @@ class SessionTracker:
         text = extract_plain_text(message)
         forgotten = any(kw in text for kw in _FORGET_KEYWORDS)
         now = self._clock_ms()
+        # 无论是否为纯表情包/图片，均递增全量入站序号，供规划前置区分「真有新消息」与「静默自唤醒」
+        self._all_inbound_counter += 1
+        self._last_all_inbound_seq[session_id] = self._all_inbound_counter
         if text and not forgotten:
             self._inbound_counter += 1
             self._last_inbound_summary[session_id] = f"{display_name or '群友'}说「{text[:80]}」"
@@ -342,6 +347,10 @@ class SessionTracker:
     def last_inbound_seq(self, session_id: str) -> int:
         """返回该会话最近一条入站消息的单调序号，供规划前置预召回在无新消息空转时跳过重复查询。"""
         return self._last_inbound_seq.get(session_id, 0)
+
+    def all_inbound_seq(self, session_id: str) -> int:
+        """返回包含纯表情包/图片在内的全量入站单调序号，供区分静默自唤醒与新入站消息。"""
+        return self._last_all_inbound_seq.get(session_id, 0)
 
     async def ensure_groups_resolved(self) -> None:
         """确保已向宿主查询过白名单群的群名与 stream_id，避免重启后首次按群名发群/晒图漏匹配。"""
@@ -565,7 +574,10 @@ def insert_stable_brief_item(items: List[Any], text: str, *, item_id: str = "mai
         "（哪怕对方只随口提了一句、字面看似普通中文，或是在点破某个梗背后的真实事件），"
         "先调用 lookup_unknown_topic 让 Hermes 现场联网查清事实再回复，后台会同步沉淀进跨端见闻；"
         "没查实前切勿仅凭字面瞎猜成谐音梗或不懂装懂敷衍过去；\n"
-        "- 若群友聊起某事让你隐约想起以前刷过的 B 站视频或名场面、需要现场翻找原链接或前排热评接梗，可顺手调用 search_bilibili_video 搜出原视频链接与热评原句甩出来（搜不到就按已有印象聊，别硬凑）。\n"
+        "- 若群友聊起某事让你隐约想起以前刷过的 B 站视频或名场面、需要现场翻找原链接或前排热评接梗，可顺手调用 search_bilibili_video 搜出原视频链接与热评原句甩出来（搜不到就按已有印象聊，别硬凑）；\n"
+        "- 【去自我中心与群聊分寸】上方你的生活主线与待办约定仅作群友主动问起时的背景底色，群聊不是你的个人工作汇报台；"
+        "当群内安静无新消息唤醒、群友只发无字表情包/复读队形/单字感叹（如“草”“👀”），或明确表示潜水/不懂时，"
+        "严禁把话题强行拽回你自己的游戏主线、待办约定或几小时前聊过的旧梗，更严禁主动点名 @ 未呼叫你的群友，优先直接无参数 wait 保持安静。\n"
         "</maigo-life-brief>"
     )
     new_items.insert(pos, build_context_item(wrapped, item_id=item_id, stable=True))
@@ -637,13 +649,14 @@ def format_dynamic_block(
     target_visibility: str = "group",
     is_quiet_hours: bool = False,
     is_offline_idle: bool = False,
+    suspend_offline_promises: bool = False,
 ) -> str:
     """将快层动态信息、实机在播/离线状态、作息约束、多维见闻与高置信度预召回格式化为参考块。"""
     sections: List[str] = []
     if is_offline_idle and "开直播" not in live_context:
         sections.append(
             "【当前实机状态】你此刻没有在开直播，也没有在运行 Minecraft 游戏客户端"
-            "（被问到“现在在玩吗/在播吗”时如实说现在没开游戏，切勿嘴硬说还在玩或当场许诺马上截图）。"
+            "（被问到“现在在玩吗/在播吗”时如实说现在没开游戏；严禁在群里自发汇报模组排查进展，严禁许诺“等下出来喊你看/马上截图”）。"
         )
     if is_quiet_hours:
         sections.append(
@@ -718,7 +731,12 @@ def format_dynamic_block(
         if len(tlines) > 1:
             sections.append("\n".join(tlines))
     if open_promises:
-        plines = ["还未兑现的跨端约定（没完成前别说成已做完）："]
+        promise_header = (
+            "挂起中的跨端约定（当前未开播，仅在群友主动问起时说明留待下次开播处理；严禁在群里主动提起、汇报进度或拉人围观）："
+            if suspend_offline_promises
+            else "还未兑现的跨端约定（没完成前别说成已做完）："
+        )
+        plines = [promise_header]
         for prom in open_promises[:5]:
             content = str(prom.get("content") or "").strip()
             if content:

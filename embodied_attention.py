@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -57,9 +58,17 @@ _GENERIC_TOPIC_STOP = frozenset(
         "真的假的",
     }
 )
+_MEDIA_PLACEHOLDER_ONLY_RE = re.compile(r"^(?:\[(?:表情包|表情|图片|动画表情)[^\]]*\]\s*)+$")
+_RETREAT_SIGNAL_RE = re.compile(r"(我是潜水|潜水选手|别问我|我不知道|我不懂|我就看看)")
 _SHORT_FILLERS = frozenset(
     {
         "草",
+        "👀",
+        "?",
+        "？",
+        "...",
+        "…",
+        "呃",
         "哈",
         "哈哈",
         "哈哈哈",
@@ -130,10 +139,12 @@ def sanitize_public_text(text: str) -> str:
 
 
 def _is_low_effort_text(text: str, *, is_emoji: bool, is_picture: bool, prev_raw_text: str) -> bool:
-    """识别无需高负荷脑力接茬的纯水词、单表情与复读刷屏消息。"""
+    """识别无需高负荷脑力接茬的纯水词、无字表情图与复读刷屏消息。"""
     clean = " ".join((text or "").split()).strip()
     if not clean:
         return is_emoji or not is_picture
+    if _MEDIA_PLACEHOLDER_ONLY_RE.match(clean):
+        return True
     norm = _PUNCT_SPACE_RE.sub("", clean).lower()
     if not norm:
         return True
@@ -184,6 +195,143 @@ class InboundClassification:
     low_effort_noise: bool
     ask_for_bot: bool
     plain_text: str
+    is_sticker_only: bool = False
+    is_repeat_chain: bool = False
+    retreat_signal: bool = False
+
+
+def sanitize_group_planner_output_items(
+    output_items: Sequence[Any],
+    *,
+    allow_sender_at: bool,
+    is_silent_idle_wakeup: bool,
+) -> Tuple[List[Any], bool]:
+    """在群聊 Planner 输出落地前执行物理护栏，剥离非点名乱 @ 与静默空转自轮询闹钟。
+
+    触发条件：``maisaka.planner.after_response`` 针对群聊响应调用；
+    执行顺序：保留非工具调用与未被拦截项的原始引用（保住宿主原生 replay），仅对需要剥离
+    ``seconds`` / ``wait_seconds`` / ``attach_at`` 的 ``FunctionCallItem`` 深拷贝改写 args。
+    """
+    result: List[Any] = []
+    changed = False
+    for item in output_items:
+        if not isinstance(item, dict) or item.get("item_type") != "FunctionCallItem":
+            result.append(item)
+            continue
+        tool_call = item.get("tool_call")
+        if not isinstance(tool_call, dict):
+            result.append(item)
+            continue
+        func_name = str(tool_call.get("func_name") or "").strip()
+        args = tool_call.get("args")
+        if not isinstance(args, dict):
+            result.append(item)
+            continue
+
+        new_args: Optional[Dict[str, Any]] = None
+        if func_name == "wait" and is_silent_idle_wakeup and args.get("seconds") is not None:
+            new_args = dict(args)
+            new_args.pop("seconds", None)
+        elif func_name == "reply":
+            need_strip_wait = (
+                is_silent_idle_wakeup
+                and args.get("after_reply", "wait") != "continue"
+                and args.get("wait_seconds") is not None
+            )
+            raw_at = args.get("attach_at")
+            has_at = isinstance(raw_at, list) and len(raw_at) > 0
+            need_strip_at = has_at and (not allow_sender_at or len(raw_at) > 1)
+            if need_strip_wait or need_strip_at:
+                new_args = dict(args)
+                if need_strip_wait:
+                    new_args.pop("wait_seconds", None)
+                if need_strip_at:
+                    if not allow_sender_at:
+                        new_args.pop("attach_at", None)
+                    elif isinstance(raw_at, list):
+                        # 直接呼叫时最多保留 1 个目标，防止顺手双 @ 拉无辜群友下水
+                        new_args["attach_at"] = [raw_at[0]]
+
+        if new_args is not None:
+            copied = deepcopy(item)
+            copied["tool_call"]["args"] = new_args
+            result.append(copied)
+            changed = True
+        else:
+            result.append(item)
+    return result, changed
+
+
+def strip_unsolicited_group_ats(
+    message: Dict[str, Any],
+    *,
+    cls: Optional[InboundClassification],
+) -> Optional[Dict[str, Any]]:
+    """在 ``send_service.before_send`` 兜底剥离群聊出站消息中的无端 @ 组件并同步清理纯文本前导空格。
+
+    触发条件：群聊非通知消息出站前调用；
+    执行顺序：仅当近期入站消息明确直接呼叫麦麦且有发送者 ID 时，最多放行 1 个指向该呼叫者的 ``at``，
+    其余 ``at`` 一律剔除；若未发生剔除或剔除后消息组件为空则原样放行以免破坏发送契约。
+    """
+    if not isinstance(message, dict) or bool(message.get("is_notify", False)):
+        return None
+    msg_info = message.get("message_info")
+    group_info = msg_info.get("group_info") if isinstance(msg_info, dict) else None
+    if not (isinstance(group_info, dict) and str(group_info.get("group_id") or "").strip()):
+        return None
+    raw_comps = message.get("raw_message")
+    if not isinstance(raw_comps, list) or not raw_comps:
+        return None
+
+    allow_uid = cls.sender_id.strip() if (cls is not None and cls.direct_call and cls.sender_id.strip()) else ""
+    kept_allowed_at = False
+    kept_comps: List[Any] = []
+    removed_targets: List[Tuple[str, str, str]] = []
+
+    for comp in raw_comps:
+        if isinstance(comp, dict) and str(comp.get("type") or "").strip().lower() == "at":
+            cdata = comp.get("data") if isinstance(comp.get("data"), dict) else {}
+            t_uid = str(cdata.get("target_user_id") or "").strip()
+            t_card = str(cdata.get("target_user_cardname") or "").strip()
+            t_nick = str(cdata.get("target_user_nickname") or "").strip()
+            if allow_uid and t_uid == allow_uid and not kept_allowed_at:
+                kept_allowed_at = True
+                kept_comps.append(comp)
+            else:
+                removed_targets.append((t_card, t_nick, t_uid))
+        else:
+            kept_comps.append(comp)
+
+    if not removed_targets:
+        return None
+    if kept_comps and isinstance(kept_comps[0], dict) and str(kept_comps[0].get("type") or "").strip().lower() == "text":
+        first = dict(kept_comps[0])
+        if isinstance(first.get("data"), str):
+            first["data"] = first["data"].lstrip(" ")
+            if not first["data"] and len(kept_comps) > 1:
+                kept_comps.pop(0)
+            else:
+                kept_comps[0] = first
+    if not kept_comps:
+        return None
+
+    plain = str(message.get("processed_plain_text") or "")
+    if plain:
+        labels: List[str] = []
+        for t_card, t_nick, t_uid in removed_targets:
+            for item in (t_card, t_nick, t_uid):
+                if item and item not in labels:
+                    labels.append(item)
+        labels.sort(key=len, reverse=True)
+        for lbl in labels:
+            plain = re.sub(rf"@{re.escape(lbl)}\s*", "", plain)
+        plain = re.sub(r" {2,}", " ", plain).strip()
+
+    updated = dict(message)
+    updated["raw_message"] = kept_comps
+    if "processed_plain_text" in updated or plain:
+        updated["processed_plain_text"] = plain
+    return updated
 
 
 class EmbodiedAttentionCoordinator:
@@ -295,11 +443,32 @@ class EmbodiedAttentionCoordinator:
                                 direct_call = True
                                 break
 
-        low_effort_noise = False if direct_call else _is_low_effort_text(
-            clean_text,
-            is_emoji=bool(message.get("is_emoji")),
-            is_picture=bool(message.get("is_picture")),
-            prev_raw_text=prev_raw_text,
+        sticker_tag_only = bool(clean_text and _MEDIA_PLACEHOLDER_ONLY_RE.match(clean_text))
+        is_sticker_only = bool(
+            not direct_call
+            and (
+                bool(message.get("is_emoji"))
+                or sticker_tag_only
+                or (bool(message.get("is_picture")) and not clean_text)
+            )
+        )
+        norm_cur = _PUNCT_SPACE_RE.sub("", clean_text).lower()
+        norm_prev = _PUNCT_SPACE_RE.sub("", (prev_raw_text or "")).lower()
+        is_repeat_chain = bool(not direct_call and norm_cur and norm_prev and norm_cur == norm_prev)
+        retreat_signal = bool(not direct_call and clean_text and _RETREAT_SIGNAL_RE.search(clean_text))
+        low_effort_noise = (
+            False
+            if direct_call
+            else (
+                is_sticker_only
+                or is_repeat_chain
+                or _is_low_effort_text(
+                    clean_text,
+                    is_emoji=bool(message.get("is_emoji")),
+                    is_picture=bool(message.get("is_picture")),
+                    prev_raw_text=prev_raw_text,
+                )
+            )
         )
         ask_for_bot = direct_call or any(marker in clean_text for marker in _LIVE_ASK_MARKERS)
         cls = InboundClassification(
@@ -310,6 +479,9 @@ class EmbodiedAttentionCoordinator:
             low_effort_noise=low_effort_noise,
             ask_for_bot=ask_for_bot,
             plain_text=clean_text,
+            is_sticker_only=is_sticker_only,
+            is_repeat_chain=is_repeat_chain,
+            retreat_signal=retreat_signal,
         )
         if session_id:
             self._latest_cls_by_session[session_id] = cls
@@ -397,6 +569,54 @@ class EmbodiedAttentionCoordinator:
             f"{pacing_note}\n"
             "</maigo-embodied-state>"
         )
+
+    def build_daily_social_hint(
+        self,
+        *,
+        session_id: str,
+        is_silent_wakeup: bool = False,
+        has_active_share: bool = False,
+    ) -> str:
+        """在未开播日常群聊中依据静默巡检/表情包队形/潜水退让信号生成防骚扰与去自我中心提示。
+
+        触发条件：日常未开播群聊 Planner 请求前调用；
+        处理顺序：先判零新消息静默巡检 -> 再判对方潜水退让 -> 再判无字表情图/复读队形 -> 最后判单字水词。
+        """
+        if not self._settings.enabled:
+            return ""
+        if is_silent_wakeup and not has_active_share:
+            cue = (
+                "自上次思考以来群内没有任何新真人消息（静默巡检/等待到期唤醒）。"
+                "群聊不是你的个人工作汇报台：严禁趁冷场主动汇报你的游戏主线、挂起约定或自查模组问题，"
+                "严禁点名 @ 之前聊过天的群友，也严禁再传 seconds 给 wait 或 reply 定闹钟轮询；"
+                "请直接调用无参数 wait 保持安静。"
+            )
+            return f"<maigo-social-cue>\n{cue}\n</maigo-social-cue>"
+
+        cls = self._latest_cls_by_session.get(session_id)
+        if cls is None or not cls.is_group or cls.direct_call:
+            return ""
+
+        if cls.retreat_signal:
+            cue = (
+                "对方刚刚明确表示自己在潜水、不知道或退让收手；请读懂社交分寸，立即收手，"
+                "严禁继续 attach_at 点名追问或强约“等下喊你看”，直接无参数 wait 安静退出即可。"
+            )
+        elif cls.is_repeat_chain or cls.is_sticker_only:
+            cue = (
+                "群友发的只是无字表情包/反应图，或正在顺着队形复读上一张表情（并不是在呼叫你）；"
+                "切勿把所有表情图都往你几个小时前或昨晚聊过的个人话题/旧梗上强行对号入座。"
+                "日常群聊遇到这种气氛式斗图/发呆，优先直接无参数 wait 不插嘴（极偶尔最多不带 @ 跟一张应景表情），"
+                "严禁 attach_at 点名追问。"
+            )
+        elif cls.low_effort_noise:
+            cue = (
+                "群友只是随口发了个简短感叹/水词（如“草”“👀”），并未点名找你或向你求助；"
+                "没叫你就不必每句都接茬，严禁反过来用 attach_at 点名追问或强拉对方参与你的话题，优先无参数 wait。"
+            )
+        else:
+            return ""
+        return f"<maigo-social-cue>\n{cue}\n</maigo-social-cue>"
 
     def build_replyer_embodied_hint(
         self,

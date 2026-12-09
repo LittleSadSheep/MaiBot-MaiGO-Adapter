@@ -30,7 +30,9 @@ from .embodied_attention import (
     EmbodiedAttentionCoordinator,
     EmbodiedSettings,
     GroupPublicTopicDetector,
+    sanitize_group_planner_output_items,
     sanitize_public_text,
+    strip_unsolicited_group_ats,
 )
 from .go_live import GoLiveAnnouncer, GoLiveSettings
 from .hermes_search import HermesRunnerFn, HermesWebSearcher
@@ -99,6 +101,9 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         self._speech_buffer: Optional[SpeechWindowBuffer] = None
         self._last_pre_recall: Dict[str, tuple[int, str]] = {}
         self._pre_recall_dedup: Dict[str, tuple[str, int, str, str]] = {}
+        self._last_planner_all_seq: Dict[str, int] = {}
+        self._session_silent_wakeup: Dict[str, bool] = {}
+        self._pending_tool_continuation: Dict[str, bool] = {}
         self._last_research_ms: int = -10**9
         self._recent_research_queries: Dict[str, int] = {}
         self._poll_task: Optional[asyncio.Task[None]] = None
@@ -399,6 +404,37 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
     # 入站追踪与出站窗口归并采集
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _has_trailing_data_tool_output(items: Sequence[Any]) -> bool:
+        """判断当前 Planner 上下文末尾历史（忽略尾部注入的用户提示项）是否紧接在数据查询工具结果之后。
+
+        触发条件：区分同一逻辑回合内调完 ``recall_life`` / ``search_bilibili_video`` 后的第 2 轮继续思考，
+        与无新消息到来的 ``turn.silence`` / ``wait`` 到期静默自唤醒。
+        """
+        idx = len(items) - 1
+        while idx >= 0:
+            item = items[idx]
+            if not isinstance(item, dict):
+                idx -= 1
+                continue
+            itype = str(item.get("item_type") or "")
+            if itype == "UserMessageItem":
+                text_parts = " ".join(
+                    str(p.get("text") or "")
+                    for p in (item.get("parts") or ())
+                    if isinstance(p, dict) and p.get("type") == "text"
+                )
+                if "[回复后等待结束]" in text_parts or '"has_new_messages": false' in text_parts:
+                    return False
+                # 忽略系统在列表尾部附加的“当前时间 / maigo / 注意力”提示项，继续向前核对历史尾节点
+                idx -= 1
+                continue
+            if itype == "FunctionCallOutputItem":
+                tool_name = str(item.get("tool_name") or "").strip().lower()
+                return tool_name not in ("", "wait", "reply")
+            return False
+        return False
+
     async def _resolve_bot_nickname(self) -> str:
         """惰性读取一次宿主配置的机器人昵称，用于识别群聊文本里是否直接呼唤麦麦。"""
         if self._bot_nickname or self._nickname_probed:
@@ -422,6 +458,9 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         message = kwargs.get("message")
         if self._tracker is not None and isinstance(message, dict) and self.config.plugin.enabled:
             session_id = str(message.get("session_id") or "").strip()
+            if session_id:
+                self._session_silent_wakeup[session_id] = False
+                self._pending_tool_continuation[session_id] = False
             prev_raw = self._tracker.last_inbound_query(session_id) if session_id else ""
             self._tracker.record_inbound(message)
             plain_text = extract_plain_text(message)
@@ -476,7 +515,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
 
     @HookHandler(
         "send_service.before_send",
-        description="直播期说话-打字单核避让：开启拟人打字等待并在正开口说话时让出换气间隙",
+        description="群聊出站物理净空无端 @ 组件 + 直播期说话-打字单核避让",
     )
     async def guard_before_send(self, **kwargs: Any) -> Dict[str, Any]:
         if not self.config.plugin.enabled or not self.config.embodied.enabled:
@@ -485,10 +524,19 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             return {"action": "continue"}
         message = kwargs.get("message")
         is_notify = bool(message.get("is_notify", False)) if isinstance(message, dict) else False
+        updates: Dict[str, Any] = {}
+        if isinstance(message, dict):
+            session_id = str(message.get("session_id") or "").strip()
+            cls = None if self._session_silent_wakeup.get(session_id, False) else self._embodied.classification_of(session_id)
+            stripped_msg = strip_unsolicited_group_ats(message, cls=cls)
+            if stripped_msg is not None:
+                updates["message"] = stripped_msg
         live_load = self._embodied.resolve_live_load(self._cache.active_sessions)
         mod = await self._embodied.apply_before_send_coupling(live_load, is_notify=is_notify)
         if mod:
-            return {"action": "continue", "modified_kwargs": {**kwargs, **mod}}
+            updates.update(mod)
+        if updates:
+            return {"action": "continue", "modified_kwargs": {**kwargs, **updates}}
         return {"action": "continue"}
 
     @HookHandler(
@@ -746,6 +794,19 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
 
         branch_id = (self.config.server.branch_id or "maibot").strip().lower()
         cached = self._cache.view_of(vis)
+        cur_all_seq = self._tracker.all_inbound_seq(session_id)
+        prev_all_seq = self._last_planner_all_seq.get(session_id)
+        has_active_share = bool(
+            self._proactive_board is not None and self._proactive_board.active_dispatched_share(session_id) is not None
+        )
+        is_tool_cont = self._pending_tool_continuation.pop(session_id, False) or self._has_trailing_data_tool_output(items)
+        if prev_all_seq is not None and cur_all_seq == prev_all_seq and is_tool_cont:
+            is_silent_wakeup = bool(self._session_silent_wakeup.get(session_id, False))
+        else:
+            is_silent_wakeup = bool(vis in ("group", "public") and prev_all_seq is not None and cur_all_seq == prev_all_seq)
+        self._last_planner_all_seq[session_id] = cur_all_seq
+        self._session_silent_wakeup[session_id] = is_silent_wakeup
+
         # 非白名单群走 public 只读兜底时不查询跨端熟人名片，严守群间隐私边界
         active_actors = (
             self._tracker.recent_actors_param(session_id)
@@ -768,11 +829,11 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             except MaiGOClientError as exc:
                 self.ctx.logger.warning(f"拉取 MaiGO 实时上下文失败，改用本地持久化缓存: {exc}")
 
-            # 双保险自动预召回：仅对有效提问查强命中跨端细节；若群内无新入站消息仅规划空转（wait 循环），直接复用上次结果不再重复打 MaiGO
+            # 双保险自动预召回：仅对有新文本入站触发查强命中跨端细节；静默自唤醒或无新消息空转时跳过，防把旧梗塞回无辜表情包
             query_text = self._tracker.last_inbound_query(session_id)
             query_seq = self._tracker.last_inbound_seq(session_id)
             primary_scope = self._tracker.primary_context_scope(session_id, vis)
-            if self.config.injection.pre_recall_enabled and is_pre_recall_candidate_query(query_text):
+            if self.config.injection.pre_recall_enabled and not is_silent_wakeup and is_pre_recall_candidate_query(query_text):
                 cached_pr = self._pre_recall_dedup.get(session_id)
                 if cached_pr is not None and cached_pr[0] == vis and cached_pr[1] == query_seq and cached_pr[2] == query_text:
                     pre_recalled = cached_pr[3]
@@ -838,9 +899,19 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             target_visibility=vis,
             is_quiet_hours=is_quiet and vis in ("group", "public"),
             is_offline_idle=(live_load is None and vis in ("group", "public")),
+            suspend_offline_promises=(live_load is None and vis in ("group", "public")),
         )
         if self._embodied is not None and self.config.embodied.enabled:
-            embodied_hint = self._embodied.build_planner_embodied_hint(live_load, session_id=session_id)
+            if live_load is not None:
+                embodied_hint = self._embodied.build_planner_embodied_hint(live_load, session_id=session_id)
+            elif vis in ("group", "public"):
+                embodied_hint = self._embodied.build_daily_social_hint(
+                    session_id=session_id,
+                    is_silent_wakeup=is_silent_wakeup,
+                    has_active_share=has_active_share,
+                )
+            else:
+                embodied_hint = ""
             if embodied_hint:
                 dynamic_text = f"{dynamic_text}\n\n{embodied_hint}" if dynamic_text else embodied_hint
         if dynamic_text:
@@ -850,6 +921,63 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 item_id=f"maigo-dynamic-context-{vis}",
             )
         return {"action": "continue", "modified_kwargs": {**kwargs, "items": new_items}}
+
+    @HookHandler(
+        "maisaka.planner.after_response",
+        description="群聊防骚扰物理护栏：剥离非点名回复的乱 @ 参数并拦截静默空转自轮询闹钟",
+    )
+    async def guard_after_planner_response(self, **kwargs: Any) -> Dict[str, Any]:
+        if not self.config.plugin.enabled or not self.config.embodied.enabled:
+            return {"action": "continue"}
+        if self._tracker is None or self._embodied is None:
+            return {"action": "continue"}
+        if kwargs.get("item_schema_version") != _CONTEXT_ITEM_SCHEMA_VERSION:
+            return {"action": "continue"}
+        output_items = kwargs.get("output_items")
+        if not isinstance(output_items, list) or not output_items:
+            return {"action": "continue"}
+
+        session_id = str(kwargs.get("session_id") or "").strip()
+        if not session_id:
+            return {"action": "continue"}
+        gid = self._tracker.group_id_of(session_id)
+        if not gid:
+            vis = await self._tracker.resolve_injection_visibility(session_id)
+            if vis not in ("group", "public"):
+                return {"action": "continue"}
+
+        # 若本轮只调用了查证/检索类工具而未结束思考（非 wait 且非 wait 模式 reply），记下续接标志以免下一轮被误判静默唤醒
+        has_non_pause_step = False
+        for it in output_items:
+            if not isinstance(it, dict) or it.get("item_type") != "FunctionCallItem":
+                continue
+            tc = it.get("tool_call")
+            if not isinstance(tc, dict):
+                continue
+            fn = str(tc.get("func_name") or "").strip()
+            targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            if fn and fn != "wait" and (fn != "reply" or targs.get("after_reply") == "continue"):
+                has_non_pause_step = True
+        self._pending_tool_continuation[session_id] = has_non_pause_step
+
+        is_silent_raw = bool(self._session_silent_wakeup.get(session_id, False))
+        cls = self._embodied.classification_of(session_id)
+        allow_sender_at = bool(cls is not None and cls.direct_call and not is_silent_raw)
+        has_active_share = bool(
+            self._proactive_board is not None and self._proactive_board.active_dispatched_share(session_id) is not None
+        )
+        is_silent_idle = is_silent_raw and not has_active_share
+        cleaned_items, changed = sanitize_group_planner_output_items(
+            output_items,
+            allow_sender_at=allow_sender_at,
+            is_silent_idle_wakeup=is_silent_idle,
+        )
+        if not changed:
+            return {"action": "continue"}
+        self.ctx.logger.info(
+            f"群聊防骚扰护栏已清理 Planner 工具参数（session={session_id}, allow_at={allow_sender_at}, silent_idle={is_silent_idle}）"
+        )
+        return {"action": "continue", "modified_kwargs": {**kwargs, "output_items": cleaned_items}}
 
     @HookHandler(
         "maisaka.replyer.before_request",
@@ -867,6 +995,11 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             return {"action": "continue"}
 
         view = self._cache.view_of(vis)
+        live_load = (
+            self._embodied.resolve_live_load(self._cache.active_sessions)
+            if self._embodied is not None
+            else None
+        )
         max_live = max(100, int(self.config.injection.replyer_max_chars))
         snippets: List[str] = []
         if view.live_context.strip():
@@ -874,7 +1007,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             if len(live_short) > max_live:
                 live_short = live_short[: max_live - 1].rstrip() + "…"
             snippets.append(f"跨端动态：{live_short}")
-        if view.open_promises:
+        # 未开播期间在普通群聊挂起待办约定，不再向回复器反复灌输催办导致冷场汇报个人任务
+        if view.open_promises and not (vis in ("group", "public") and live_load is None):
             promise_titles = "；".join(
                 str(p.get("content") or "").strip() for p in view.open_promises[:3] if p.get("content")
             )
@@ -895,11 +1029,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             if self._clock_ms() - ts_ms <= _PRE_RECALL_CACHE_TTL_MS and recalled_text:
                 snippets.append(f"相关跨端回忆：\n{recalled_text}")
 
-        live_load = (
-            self._embodied.resolve_live_load(self._cache.active_sessions)
-            if self._embodied is not None
-            else None
-        )
         gid = self._tracker.group_id_of(session_id)
         if self._embodied is not None and self.config.embodied.enabled:
             embodied_reply_hint = self._embodied.build_replyer_embodied_hint(
@@ -1261,6 +1390,26 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "").strip()
         if not is_private and stream_id and self._tracker is not None:
             is_private = (await self._tracker.resolve_visibility(stream_id)) == "private"
+
+        # 群聊静默空转唤醒或仅收到无字表情包/单字水词时，阻止 Planner 借用外部检索工具自发搜自己的个人问题
+        if not is_private and stream_id:
+            is_silent = self._session_silent_wakeup.get(stream_id, False)
+            cls = self._embodied.classification_of(stream_id) if self._embodied is not None else None
+            is_trivial_non_call = bool(
+                cls is not None
+                and cls.is_group
+                and not cls.direct_call
+                and (cls.is_sticker_only or cls.low_effort_noise)
+            )
+            if is_silent or is_trivial_non_call:
+                return {
+                    "success": True,
+                    "skipped_self_initiated": True,
+                    "live_searched": False,
+                    "found": False,
+                    "results": [],
+                    "content": "当前群内无人提及新词或仅在发表情包/静默等待，无需联网查证个人旧话题，请直接保持安静 wait。",
+                }
 
         # 1. 优先由同机 Hermes 搜索后端现场核实，保证当轮直接拿到实事依据（不盲猜硬接）
         live_res: Dict[str, Any] = {"available": False, "found": False, "items": [], "content": ""}

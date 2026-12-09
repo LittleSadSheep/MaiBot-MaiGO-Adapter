@@ -436,9 +436,10 @@ async def test_planner_two_layer_injection_replyer_and_non_whitelist_isolation()
         assert client.context_requests[-1]["target_visibility"] == "public"
         assert client.context_requests[-1]["active_actors"] == ""
 
-        # 非白名单群 replyer 同样只读注入 public 公开动态，但出站发言严格不上报
+        # 非白名单群 replyer 未开播时仅注入公开动态、不灌输挂起约定，但出站发言严格不上报
         rep_pub = await plugin.inject_into_replyer(session_id=NON_WHITELIST_STREAM_ID, extra_prompt="")
-        assert "下次直播补齐灯塔台阶" in rep_pub["modified_kwargs"]["extra_prompt"]
+        assert "你刚刚结束了bilibili直播《海边灯塔》" in rep_pub["modified_kwargs"]["extra_prompt"]
+        assert "下次直播补齐灯塔台阶" not in rep_pub["modified_kwargs"]["extra_prompt"]
         assert "今晚在 MC 建一座新灯塔" not in rep_pub["modified_kwargs"]["extra_prompt"]
         await plugin.report_outbound_speech(
             sent=True,
@@ -467,11 +468,12 @@ async def test_planner_two_layer_injection_replyer_and_non_whitelist_isolation()
             )
         )
 
-        # 回复前置勾子保留现有 extra_prompt 并追加
+        # 回复前置勾子保留现有 extra_prompt 并追加（未开播群聊不塞待办约定，避免冷场汇报）
         rep = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="保持俏皮语气")
         combined = rep["modified_kwargs"]["extra_prompt"]
         assert combined.startswith("保持俏皮语气") and "<maigo-reply-context>" in combined
-        assert "今晚在 MC 建一座新灯塔" in combined
+        assert "今晚准备测试跨端直播记忆" in combined
+        assert "今晚在 MC 建一座新灯塔" not in combined
 
         # 离线场景退回本地已持久化缓存继续可用，绝不抛异常
         client.fail_network = True

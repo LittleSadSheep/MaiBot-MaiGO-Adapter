@@ -137,12 +137,24 @@ async def test_planner_auto_prerecall_routing_note_and_thin_replyer_injection() 
         assert "【顺手想起来的跨端细节】" in dynamic_text
         assert "远古残骸" in dynamic_text
 
-        # 无新入站消息时规划器重复空转（wait 循环）应复用上次预召回结果，不重复请求 MaiGO
-        res_repeat = await plugin.inject_into_planner(
+        # 同一回合工具续接（例如刚调完 recall_life 后进入第 2 轮）应复用上次预召回结果，不重复请求 MaiGO
+        tool_cont_items: List[Dict[str, Any]] = [
+            {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+            {"item_type": "FunctionCallOutputItem", "call_id": "c-r1", "output": "检索完成", "success": True, "tool_name": "recall_life"},
+            {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前时刻指令"}]},
+        ]
+        res_cont = await plugin.inject_into_planner(
+            session_id=WHITELIST_STREAM_ID, items=tool_cont_items, item_schema_version=1
+        )
+        assert len(client.recall_calls) == 1
+        assert "远古残骸" in res_cont["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+
+        # 群内无新入站消息时的静默唤醒（非工具续接）：跳过预召回且下发安静退出约束
+        res_silent = await plugin.inject_into_planner(
             session_id=WHITELIST_STREAM_ID, items=items, item_schema_version=1
         )
         assert len(client.recall_calls) == 1
-        assert "远古残骸" in res_repeat["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+        assert "静默巡检/等待到期唤醒" in res_silent["modified_kwargs"]["items"][-2]["parts"][0]["text"]
 
         # 新入站消息到达后才重新触发预召回
         await plugin.track_inbound_message(
@@ -158,11 +170,11 @@ async def test_planner_auto_prerecall_routing_note_and_thin_replyer_injection() 
         await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=items, item_schema_version=1)
         assert len(client.recall_calls) == 2
 
-        # 回复前置仅精简注入动态近况、待办约定与本轮预召回，不再重复堆砌整段慢层 stable_brief
+        # 回复前置仅精简注入动态近况、排期与本轮预召回（未开播普通群挂起待办约定不催办；已开播时才注入约定）
         rep = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="保持自然语气")
         rep_prompt = rep["modified_kwargs"]["extra_prompt"]
         assert "远古残骸" in rep_prompt
-        assert "今晚在 MC 建一座新灯塔" in rep_prompt
+        assert "今晚在 MC 建一座新灯塔" not in rep_prompt
         assert "在B站刷到手工粘土视频" not in rep_prompt
 
         # 工具调用 recall_life 必须声明顶层可见（不藏在 tool_search 延迟工具里），且默认预算覆盖云端向量延迟

@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from tests.fake_host import (
+    NOTIFY_GROUP_ID,
+    NOTIFY_STREAM_ID,
+    PRIVATE_STREAM_ID,
     WHITELIST_GROUP_ID,
     WHITELIST_GROUP_NAME,
     WHITELIST_STREAM_ID,
@@ -465,6 +468,12 @@ class _JargonRecallStubClient(_BoardStubClient):
         super().__init__()
         self.recall_map = dict(recall_map)
         self.recall_calls: List[Dict[str, Any]] = []
+        self.open_promises: List[Dict[str, Any]] = []
+
+    async def get_context(self, **kwargs: Any) -> Dict[str, Any]:
+        res = await super().get_context(**kwargs)
+        res["open_promises"] = list(self.open_promises)
+        return res
 
     async def recall_life(self, **kwargs: Any) -> str:
         self.recall_calls.append(dict(kwargs))
@@ -596,5 +605,266 @@ async def test_jargon_bridge_dispatches_unseen_high_freq_and_isolates_private_or
         await plugin.flush_pending_tasks()
         assert len(client.recall_calls) == calls_before
         assert len(client.posted_boards) == 1
+    finally:
+        await plugin.on_unload()
+
+
+async def test_daily_social_cues_and_suspend_offline_promises_in_group() -> None:
+    """验证日常未开播群聊对纯表情包/复读队形/潜水退让/单字感叹注入退让提示，并挂起待办约定。"""
+    host = FakeHost()
+    client = _JargonRecallStubClient({"昨晚记忆线索": "- 昨晚聊过的某话题"})
+    client.active_sessions = []
+    client.open_promises = [
+        {"id": 88, "anchor_type": "promise", "content": "下次开播去下界探险", "status": "open"}
+    ]
+    clock = ManualClock(1_957_000_000_000)
+    plugin = _make_embodied_plugin(host, client, clock, sleeps=[])
+    await plugin.on_load()
+
+    base_items: List[Dict[str, Any]] = [
+        {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+        {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前时刻指令"}]},
+    ]
+    try:
+        # 1. 无字思考表情包 -> Planner 提示优先 wait、严禁强扯回昨晚旧话题，且挂起约定；Replyer 不收约定催办
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u101", "[表情包: 思考,疑惑,发呆]")
+        )
+        p1 = await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1)
+        dyn1 = p1["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+        assert "<maigo-social-cue>" in dyn1
+        assert "无字表情包/反应图" in dyn1
+        assert "挂起中的跨端约定" in dyn1
+        rep1 = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="")
+        assert "下次开播去下界探险" not in rep1["modified_kwargs"]["extra_prompt"]
+
+        # 2. 另一位群友跟队形复读同一表情包 -> 识别 repeat_chain
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u102", "[表情包: 思考,疑惑,发呆]")
+        )
+        cls2 = plugin._embodied.classification_of(WHITELIST_STREAM_ID)
+        assert cls2 is not None and cls2.is_repeat_chain is True
+        p2 = await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1)
+        assert "顺着队形复读" in p2["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+
+        # 3. 群友明说“我不知道，我是潜水选手” -> 退让收手信号
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u103", "我不知道，我是潜水选手")
+        )
+        p3 = await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1)
+        assert "潜水、不知道或退让收手" in p3["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+
+        # 4. 单字“草” -> 低脑力水词退让提示
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u104", "草")
+        )
+        p4 = await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1)
+        assert "简短感叹/水词" in p4["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+    finally:
+        await plugin.on_unload()
+
+
+async def test_silent_wakeup_sanitizes_polling_and_blocks_lookup_self_search() -> None:
+    """验证群聊静默唤醒跳过预召回、物理剥离定时自唤醒闹钟与乱艾特，并阻止静默轮次滥用查梗工具。"""
+    host = FakeHost()
+    client = _JargonRecallStubClient({"长句热议事件回忆": "- 之前查到的某热议事件"})
+    search_queries: List[str] = []
+
+    async def fake_hermes(query: str) -> Dict[str, Any]:
+        search_queries.append(query)
+        return {"available": True, "found": True, "items": [{"title": "x", "url": "https://example.invalid", "snippet": "s"}], "content": "命中"}
+
+    clock = ManualClock(1_958_000_000_000)
+    plugin = _make_embodied_plugin(host, client, clock, sleeps=[], hermes_runner=fake_hermes)
+    plugin._plugin_config_instance.research.live_search_enabled = True
+    await plugin.on_load()
+
+    base_items: List[Dict[str, Any]] = [
+        {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+        {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前时刻指令"}]},
+    ]
+    try:
+        # 1. 新入站文本触发首次规划与预召回
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u1", "这个长句热议事件回忆挺离谱的")
+        )
+        await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1)
+        assert len(client.recall_calls) == 1
+
+        # 2. 群内无任何新消息再次进入 Planner（模拟 turn.silence 或 wait 到期）：
+        #    跳过预召回 + 下发静默巡检硬约束 + after_response 剥离 wait(seconds) 与 reply(attach_at/wait_seconds)
+        p_silent = await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1)
+        assert len(client.recall_calls) == 1
+        dyn_silent = p_silent["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+        assert "静默巡检/等待到期唤醒" in dyn_silent
+
+        raw_out = [
+            {
+                "item_type": "FunctionCallItem",
+                "meta": {"item_id": "fc-1", "logical_turn_id": "lt-1", "timestamp": "2026-12-09T10:18:00"},
+                "tool_call": {"call_id": "c1", "func_name": "wait", "args": {"seconds": 600}, "extra_content": None},
+            },
+            {
+                "item_type": "FunctionCallItem",
+                "meta": {"item_id": "fc-2", "logical_turn_id": "lt-1", "timestamp": "2026-12-09T10:18:01"},
+                "tool_call": {
+                    "call_id": "c2",
+                    "func_name": "reply",
+                    "args": {"chat_anlyze": "汇报进展", "attach_at": ["m1"], "wait_seconds": 600},
+                    "extra_content": None,
+                },
+            },
+        ]
+        hook_res = await plugin.guard_after_planner_response(
+            session_id=WHITELIST_STREAM_ID,
+            output_items=raw_out,
+            item_schema_version=1,
+        )
+        assert hook_res["modified_kwargs"]["item_schema_version"] == 1
+        cleaned = hook_res["modified_kwargs"]["output_items"]
+        assert cleaned[0]["tool_call"]["args"] == {}
+        assert "attach_at" not in cleaned[1]["tool_call"]["args"]
+        assert "wait_seconds" not in cleaned[1]["tool_call"]["args"]
+
+        # 3. 静默轮次调用 lookup_unknown_topic 试图自查自身游戏 bug -> 必须直接拦下不搜网不写板
+        lu_silent = await plugin.handle_lookup_unknown_topic(
+            query="某种虚构模组熔炉异常",
+            stream_id=WHITELIST_STREAM_ID,
+            group_id=WHITELIST_GROUP_ID,
+        )
+        assert lu_silent["skipped_self_initiated"] is True
+        assert search_queries == []
+        assert client.posted_boards == []
+
+        # 4. 若刚刚进群的是单一“草”或纯表情包，同样拦截自嗨搜网
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u2", "草")
+        )
+        lu_noise = await plugin.handle_lookup_unknown_topic(
+            query="虚构排查问题",
+            stream_id=WHITELIST_STREAM_ID,
+            group_id=WHITELIST_GROUP_ID,
+        )
+        assert lu_noise["skipped_self_initiated"] is True
+        assert search_queries == []
+
+        # 5. 私聊不在群防骚扰范围内：wait(seconds=300) 必须原样放行
+        await plugin.track_inbound_message(
+            message={
+                "session_id": PRIVATE_STREAM_ID,
+                "platform": "qq",
+                "processed_plain_text": "等我十分钟查一下",
+                "message_info": {"user_info": {"user_id": "p1", "user_nickname": "私聊好友"}},
+            }
+        )
+        await plugin.inject_into_planner(session_id=PRIVATE_STREAM_ID, items=base_items, item_schema_version=1)
+        await plugin.inject_into_planner(session_id=PRIVATE_STREAM_ID, items=base_items, item_schema_version=1)
+        priv_out = [
+            {
+                "item_type": "FunctionCallItem",
+                "meta": {"item_id": "fc-p1", "logical_turn_id": "lt-p1", "timestamp": "2026-12-09T10:19:00"},
+                "tool_call": {"call_id": "cp1", "func_name": "wait", "args": {"seconds": 300}, "extra_content": None},
+            }
+        ]
+        priv_res = await plugin.guard_after_planner_response(
+            session_id=PRIVATE_STREAM_ID, output_items=priv_out, item_schema_version=1
+        )
+        assert priv_res == {"action": "continue"}
+    finally:
+        await plugin.on_unload()
+
+
+async def test_group_at_guardrails_keep_caller_only_and_strip_unsolicited_before_send() -> None:
+    """验证点名呼叫麦麦时仅允许回艾特呼叫者一人，未点名或夹带旁人时前后双钩子一律剥离（开播通知豁免）。"""
+    host = FakeHost()
+    client = _JargonRecallStubClient({})
+    clock = ManualClock(1_959_000_000_000)
+    plugin = _make_embodied_plugin(host, client, clock, sleeps=[])
+    await plugin.on_load()
+
+    base_items: List[Dict[str, Any]] = [
+        {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+        {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前时刻指令"}]},
+    ]
+    try:
+        # 1. u201 直接 @ 麦麦求助 -> Planner 想双艾特 [m_caller, m_bystander]，after_response 只留首位
+        call_msg = _group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u201", "麦麦看看这个配置对不对")
+        call_msg["is_at"] = True
+        await plugin.track_inbound_message(message=call_msg)
+        await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1)
+
+        out_double_at = [
+            {
+                "item_type": "FunctionCallItem",
+                "meta": {"item_id": "fc-at", "logical_turn_id": "lt-at", "timestamp": "2026-12-09T10:20:00"},
+                "tool_call": {
+                    "call_id": "cat1",
+                    "func_name": "reply",
+                    "args": {"chat_anlyze": "回答提问", "attach_at": ["m-u201", "m-u202"]},
+                    "extra_content": None,
+                },
+            }
+        ]
+        res_after = await plugin.guard_after_planner_response(
+            session_id=WHITELIST_STREAM_ID, output_items=out_double_at, item_schema_version=1
+        )
+        assert res_after["modified_kwargs"]["output_items"][0]["tool_call"]["args"]["attach_at"] == ["m-u201"]
+
+        # 出站兜底：若 raw_message 夹带了 u202（未呼叫者），仅保留呼叫者 u201 的 at，并清理多余文本
+        mixed_out_msg = {
+            "message_id": "out-mixed",
+            "platform": "qq",
+            "session_id": WHITELIST_STREAM_ID,
+            "is_notify": False,
+            "processed_plain_text": "@群友甲 @路人乙 看着没问题",
+            "raw_message": [
+                {"type": "at", "data": {"target_user_id": "u201", "target_user_nickname": "群友甲", "target_user_cardname": "群友甲"}},
+                {"type": "at", "data": {"target_user_id": "u202", "target_user_nickname": "路人乙", "target_user_cardname": "路人乙"}},
+                {"type": "text", "data": " 看着没问题"},
+            ],
+            "message_info": {
+                "group_info": {"group_id": WHITELIST_GROUP_ID, "group_name": WHITELIST_GROUP_NAME},
+                "user_info": {"user_id": "bot", "user_nickname": "麦麦"},
+            },
+        }
+        bs_mixed = await plugin.guard_before_send(message=mixed_out_msg, typing=False)
+        cleaned_msg = bs_mixed["modified_kwargs"]["message"]
+        at_ids = [c["data"]["target_user_id"] for c in cleaned_msg["raw_message"] if c.get("type") == "at"]
+        assert at_ids == ["u201"]
+        assert "@路人乙" not in cleaned_msg["processed_plain_text"]
+        assert "@群友甲" in cleaned_msg["processed_plain_text"]
+
+        # 2. 群里没人叫麦麦，仅路人发了无关短句 -> 出站 before_send 彻底剥离所有 at 与前导空格
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u202", "路过看看")
+        )
+        unsolicited_msg = {
+            "message_id": "out-unsol",
+            "platform": "qq",
+            "session_id": WHITELIST_STREAM_ID,
+            "is_notify": False,
+            "processed_plain_text": "@路人乙 昨晚那事我想起来了",
+            "raw_message": [
+                {"type": "at", "data": {"target_user_id": "u202", "target_user_nickname": "路人乙", "target_user_cardname": "路人乙"}},
+                {"type": "text", "data": " 昨晚那事我想起来了"},
+            ],
+            "message_info": {
+                "group_info": {"group_id": WHITELIST_GROUP_ID, "group_name": WHITELIST_GROUP_NAME},
+                "user_info": {"user_id": "bot", "user_nickname": "麦麦"},
+            },
+        }
+        bs_unsol = await plugin.guard_before_send(message=unsolicited_msg, typing=False)
+        stripped = bs_unsol["modified_kwargs"]["message"]
+        assert all(c.get("type") != "at" for c in stripped["raw_message"])
+        assert stripped["raw_message"][0]["data"] == "昨晚那事我想起来了"
+        assert stripped["processed_plain_text"] == "昨晚那事我想起来了"
+
+        # 3. 开播通知（is_notify=True）豁免，不剥离全体/指定通知 @
+        notify_msg = dict(unsolicited_msg, is_notify=True, session_id=NOTIFY_STREAM_ID)
+        notify_msg["message_info"] = {
+            "group_info": {"group_id": NOTIFY_GROUP_ID, "group_name": "开播通知群"},
+            "user_info": {"user_id": "bot", "user_nickname": "麦麦"},
+        }
+        assert await plugin.guard_before_send(message=notify_msg, typing=False) == {"action": "continue"}
     finally:
         await plugin.on_unload()
