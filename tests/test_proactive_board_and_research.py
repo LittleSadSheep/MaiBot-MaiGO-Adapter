@@ -613,3 +613,125 @@ async def test_reply_header_stripped_echo_dedup_and_active_share_replyer_handoff
         assert "【本轮主动分享必带素材】" not in rep2["modified_kwargs"]["extra_prompt"]
     finally:
         await plugin.on_unload()
+
+
+async def test_proactive_safety_filters_topic_only_group_and_proactive_guardrails() -> None:
+    """验证 X 源与纯搞笑混剪不入待分享口袋、开发群禁冷场硬塞、主动轮清 msg_id/表情包并阻断重复搜网。"""
+    host = FakeHost()
+    dev_gid = "group-dev-only"
+    dev_sid = "stream-dev-only"
+    fan_gid = "group-fan-main"
+    fan_sid = "stream-fan-main"
+    host.streams[dev_gid] = {"stream_id": dev_sid, "group_id": dev_gid, "group_name": "开发测试群"}
+    host.streams[fan_gid] = {"stream_id": fan_sid, "group_id": fan_gid, "group_name": "粉丝测试群"}
+
+    client = _BoardStubClient()
+    clock = ManualClock(_ts_ms(2026, 12, 9, 13, 0))
+    plugin = await _make_plugin(
+        host,
+        client,
+        clock,
+        allowed_groups=[dev_gid, fan_gid],
+        daily_limit=3,
+    )
+    plugin._plugin_config_instance.proactive_share.topic_match_only_group_ids = [dev_gid]
+    plugin._proactive_board.update_settings(plugin._proactive_share_settings(plugin._plugin_config_instance))
+
+    try:
+        # 1. X 风险源、方言搞笑混剪与讣告悼念全部被口袋守门拒收（stash_size=0）
+        client.board_messages_by_vis["group"] = [
+            _board_msg(
+                801,
+                source_branch="x_ops",
+                summary="外网快讯摘要",
+                url="https://x.com/demo_acc/status/1",
+                created_at_ms=clock(),
+            ),
+            _board_msg(
+                802,
+                source_branch="bilibili_ops",
+                summary="方言混剪抽象短片合集",
+                reaction="建议直接空耳笑得停不下来",
+                url="https://www.bilibili.com/video/BV1comedy001",
+                title="抽象方言混剪",
+                created_at_ms=clock(),
+            ),
+            _board_msg(
+                803,
+                source_branch="bilibili_ops",
+                summary="某制作人去世享年51岁回顾",
+                url="https://www.bilibili.com/video/BV1obit001",
+                created_at_ms=clock(),
+            ),
+        ]
+        await plugin.refresh_once()
+        assert plugin._proactive_board.stash_size == 0
+
+        # 2. 合法科技安全素材只配置允许 dev_gid（topic_match_only）且群内冷场无话题交集 -> 绝不硬塞
+        plugin._proactive_board.update_settings(
+            plugin_mod.ProactiveShareSettings(
+                enabled=True,
+                allowed_group_ids=(dev_gid,),
+                topic_match_only_group_ids=(dev_gid,),
+                daily_limit=3,
+                min_delay_ms=60_000,
+                max_delay_ms=60_000,
+            )
+        )
+        client.board_messages_by_vis["group"] = [
+            _board_msg(
+                804,
+                summary="某证书私钥截取只剩首字节256种可能漏洞",
+                reaction="脚本截成1字节太离谱",
+                url="https://example.invalid/cve/804",
+                title="弱私钥安全事故",
+                created_at_ms=clock(),
+            )
+        ]
+        await plugin.refresh_once()
+        assert plugin._proactive_board.stash_size == 1
+        clock.advance(20 * 60_000)
+        await plugin.refresh_once()
+        assert host.trigger_calls == []
+
+        # 3. 只有当 dev 群刚好正在聊“私钥”相关话题时，命中 topic_match 才顺势触发；
+        #    触发后拦截多余 msg_id/attach_at/attach_emoji，并阻断重复 search_bilibili_video / lookup_unknown_topic
+        await plugin.track_inbound_message(
+            message=_group_inbound(dev_gid, dev_sid, "u1", "最近私钥生成脚本怎么老出问题")
+        )
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+        assert host.trigger_calls[0]["metadata"]["mode"] == "topic_match"
+
+        bad_proactive_fc = [
+            {
+                "item_type": "FunctionCallItem",
+                "meta": {"item_id": "fc-pro", "logical_turn_id": "lt-p", "timestamp": "2026-12-09T13:21:00"},
+                "tool_call": {
+                    "call_id": "cp1",
+                    "func_name": "reply",
+                    "args": {
+                        "msg_id": "old-sticker-id-99",
+                        "attach_at": ["u1"],
+                        "attach_emoji": {"emotion": "委屈"},
+                        "chat_anlyze": "顺嘴接一嘴",
+                    },
+                    "extra_content": None,
+                },
+            }
+        ]
+        sanitized = await plugin.guard_after_planner_response(
+            session_id=dev_sid, output_items=bad_proactive_fc, item_schema_version=1
+        )
+        s_args = sanitized["modified_kwargs"]["output_items"][0]["tool_call"]["args"]
+        assert "msg_id" not in s_args
+        assert "attach_at" not in s_args
+        assert "attach_emoji" not in s_args
+
+        bili_block = await plugin.handle_search_bilibili_video(query="私钥", stream_id=dev_sid)
+        lookup_block = await plugin.handle_lookup_unknown_topic(query="私钥事故", stream_id=dev_sid)
+        assert bili_block.get("throttled") is True
+        assert lookup_block.get("throttled") is True
+        assert client.posted_boards == []
+    finally:
+        await plugin.on_unload()

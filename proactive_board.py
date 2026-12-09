@@ -27,6 +27,7 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .content_safety import check_proactive_share_safety
 from .context_cache import SessionTracker
 
 _KEEP_SEEN_IDS = 300
@@ -242,6 +243,8 @@ class ProactiveShareSettings:
     unanswered_lock_limit: int = 1
     group_profile_auto_enabled: bool = True
     veto_timeout_ms: int = _DEFAULT_VETO_TIMEOUT_MS
+    topic_match_only_group_ids: Tuple[str, ...] = ()
+    hush_cooldown_ms: int = 300 * 60 * 1000
 
 
 @dataclass
@@ -341,6 +344,7 @@ class GroupRuntimeState:
     recent_messages: List[Tuple[int, str, str]] = field(default_factory=list)
     # 近期本群麦麦出站发言脱敏摘要（仅留 6 小时内话题关键词与公开链接，用于同群防复读）
     recent_self_texts: List[Tuple[int, str]] = field(default_factory=list)
+    muted_until_ms: int = 0
 
     def to_persisted_dict(self) -> Dict[str, Any]:
         return {
@@ -349,6 +353,7 @@ class GroupRuntimeState:
             "unanswered_shares": self.unanswered_shares,
             "confident_topics": list(self.confident_topics),
             "recent_self_texts": [[ts, txt] for ts, txt in self.recent_self_texts[-_MAX_PERSISTED_SELF_TEXTS:]],
+            "muted_until_ms": self.muted_until_ms,
         }
 
     @classmethod
@@ -369,6 +374,7 @@ class GroupRuntimeState:
             unanswered_shares=max(0, int(data.get("unanswered_shares") or 0)),
             confident_topics=[str(x) for x in (data.get("confident_topics") or ()) if str(x).strip()][:8],
             recent_self_texts=parsed_self[-_MAX_PERSISTED_SELF_TEXTS:],
+            muted_until_ms=max(0, int(data.get("muted_until_ms") or 0)),
         )
 
 
@@ -483,6 +489,46 @@ class ProactiveBoardDispatcher:
 
     def _group_state(self, group_id: str) -> GroupRuntimeState:
         return self._groups.setdefault(group_id, GroupRuntimeState())
+
+    def mute_group(self, group_id: str, duration_ms: Optional[int] = None, *, reason: str = "") -> int:
+        """对指定群挂起主动分享静默冷却窗口（被嫌吵/自表态收声后立即停发主动搬运）。"""
+        gid = (group_id or "").strip()
+        if not gid:
+            return 0
+        now_ms = int(self._clock_ms())
+        dur = self._settings.hush_cooldown_ms if duration_ms is None else max(0, int(duration_ms))
+        if dur <= 0:
+            return 0
+        st = self._group_state(gid)
+        until_ms = now_ms + dur
+        if until_ms > st.muted_until_ms:
+            st.muted_until_ms = until_ms
+            self._logger.info(
+                f"群 {gid} 进入主动分享静默冷却 {dur // 60_000} 分钟"
+                + (f"（原因：{reason}）" if reason else "")
+            )
+            self.save()
+        return st.muted_until_ms
+
+    def is_group_muted(self, group_id: str, now_ms: Optional[int] = None) -> bool:
+        """判断指定群此刻是否处于被嫌吵后的静默冷却期内。"""
+        gid = (group_id or "").strip()
+        if not gid:
+            return False
+        st = self._groups.get(gid)
+        if st is None:
+            return False
+        cur = int(self._clock_ms()) if now_ms is None else int(now_ms)
+        return st.muted_until_ms > cur
+
+    def muted_groups_snapshot(self, now_ms: Optional[int] = None) -> Dict[str, int]:
+        """返回仍在冷却期内的群号与截至时间戳映射，供插件启动后同步给具身协调器。"""
+        cur = int(self._clock_ms()) if now_ms is None else int(now_ms)
+        return {
+            gid: st.muted_until_ms
+            for gid, st in self._groups.items()
+            if st.muted_until_ms > cur
+        }
 
     def _refresh_confident_topics(self, st: GroupRuntimeState, now_ms: int) -> None:
         """仅基于多名群友多次重复提及的词更新高置信度活跃话题；低置信度一律留空。"""
@@ -655,6 +701,7 @@ class ProactiveBoardDispatcher:
             return 0
         now_ms = int(self._clock_ms())
         added = 0
+        rejected = 0
         seen_set = set(self._seen_ids)
         for msg in board_messages:
             if not isinstance(msg, dict):
@@ -696,6 +743,18 @@ class ProactiveBoardDispatcher:
             if expires_at_ms <= now_ms:
                 continue
 
+            # 接入端安全守门：涉建政/引战/色暴、X 外网风险源、讣告悼念与纯搞笑混剪直接丢弃不入待分享口袋
+            safe_ok, reject_reason = check_proactive_share_safety(
+                source_branch=src_branch,
+                summary=summary,
+                reaction=reaction,
+                links=links,
+            )
+            if not safe_ok:
+                rejected += 1
+                self._logger.warning(f"留言 #{msg_id} 未通过主动搬运安全准入（{reject_reason}），已丢弃")
+                continue
+
             delay_ms = self._rand_int(self._settings.min_delay_ms, max(self._settings.min_delay_ms, self._settings.max_delay_ms))
             ready_at_ms = max(now_ms, created_at_ms) + delay_ms
             self._stash.append(
@@ -713,7 +772,7 @@ class ProactiveBoardDispatcher:
             )
             added += 1
 
-        if added > 0:
+        if added > 0 or rejected > 0:
             self.save()
         return added
 
@@ -766,6 +825,9 @@ class ProactiveBoardDispatcher:
     ) -> Optional[Tuple[float, str, List[str]]]:
         """评估某个候选群此刻是否适合发这条分享；不适合返回 None，适合返回 (得分, 模式, 群活跃词)。"""
         st = self._group_state(group_id)
+        # 护栏 0：被嫌吵或主动收声后的静默冷却期内，绝不再主动挑话头刷存在感
+        if st.muted_until_ms > now_ms:
+            return None
         # 护栏 1：无人回应锁死，绝不连着自说自话
         if st.unanswered_shares >= self._settings.unanswered_lock_limit:
             return None
@@ -800,6 +862,10 @@ class ProactiveBoardDispatcher:
         if st.last_human_ms > 0 and now_ms - st.last_human_ms < self._settings.busy_chat_window_ms:
             return None
         if len(recent_5m) >= 4:
+            return None
+
+        # 开发类群等仅限话题撞车接梗：不允许无关联冷场主动硬塞视频
+        if group_id in self._settings.topic_match_only_group_ids:
             return None
 
         # 路径 A2：冷群暖场窗口（安静超过 cold_group_min_idle_minutes；冷启动尚无记录时仅兜底允许）
@@ -848,18 +914,16 @@ class ProactiveBoardDispatcher:
         if recent_chat_lines:
             rehearsal_block = "\n【该群最近 10 分钟在场对话脉络】\n" + "\n".join(recent_chat_lines)
         return (
-            f"你刚才空闲刷{where}时顺手看到一个挺有意思的内容：{share.summary}{react_line}{link_block}\n"
+            f"你刚才空闲刷{where}时顺手看到一个内容：{share.summary}{react_line}{link_block}\n"
             f"{scene_hint}{profile_line}{rehearsal_block}\n"
             "【表达与把关要求（留白式真人搬运）】\n"
-            "1. 先扫一眼上面最近群聊氛围做一次反应预演：如果觉得接不上话冷场概率大、"
-            "大家正在严肃讨论正事、有人在反串阴阳或踩到在场群友雷区，就直接跳过什么都不发，千万别硬插话；\n"
-            "2. 如果决定发，按真实人类搬屎节奏出招（**越短越自然，绝不写百科说明书**）：\n"
-            "   - **有链接必先甩链接**：如果上面给了原始链接，必须把完整链接发出来，绝不能只口述内容不带链接；\n"
-            "   - **1~2 句短吐槽 + 单一最抓人槽点**：可以直接复述名场面原句/热评原话 + 链接，"
-            "或者先甩一句带情绪的定性吐槽（例如“难绷，以防你不知道XX有多草台班子”），最多再挑 1 个最反常识的数字/槽点补一嘴"
-            "（例如“256种可能直接爆破下得了”）；若自然想到旧梗可顺手跨梗接一下；\n"
-            "   - **刻意留白让大家自己看**：严禁替群友梳理事件时间线、技术原理全过程和结局（留给大家自己点链接看）；\n"
-            "   - **顺手配个表情包**：情绪贴合时可以顺手附带一个吐槽/憋笑类表情包；不要照抄摘要、不要装新闻播报机、也不要发封面图。"
+            "1. 先扫一眼上面最近群聊氛围做一次反应预演：如果是纯搞笑水视频/整活方言片段、群里根本不感兴趣或近期被嫌太闹腾，"
+            "以及正在严肃讨论正事或有人反串踩雷，就直接跳过什么都不发（无参数 wait），绝不当复读傻乐机器人；\n"
+            "2. **严禁引用旧消息与重复搜索**：决定发出时 `reply` 的 `msg_id` 必须留空（绝不能引用自己或群友过去的旧消息/旧表情包），"
+            "且链接与上下文已给齐，切勿再调用 `search_bilibili_video` 或 `lookup_unknown_topic`；\n"
+            "3. **有链接必先甩链接** + 1~2 句真实群友随口吐槽（可直接复述名场面原句或顺手跨梗接一句，"
+            "严禁替群友梳理事件时间线与技术全过程，绝不写“热评：……”前缀、不写视频时长建议和简介，"
+            "也不刻意硬配表情包、也不要发封面图，刻意留白让大家自己点开看）。"
         )
 
     async def _resolve_group_to_stream(self, group_id: str) -> Optional[str]:

@@ -204,10 +204,20 @@ class ProactiveShareConfig(PluginConfigBase):
         description="同一群两次主动搬运分享之间的最小冷却间隔（分钟，默认 3 小时）",
     )
     daily_limit: int = Field(
-        default=3,
+        default=1,
         ge=0,
         le=20,
         description="全局每日主动搬运分享上限（条）；设为 0 表示只收纳不主动发群",
+    )
+    topic_match_only_group_ids: List[str] = Field(
+        default_factory=list,
+        description="禁止冷场主动塞视频、仅允许在群友正聊高度相关话题时顺势接梗的群号列表（如开发群）",
+    )
+    hush_cooldown_minutes: int = Field(
+        default=300,
+        ge=0,
+        le=1_440,
+        description="当群友明确喊停/嫌吵时，对该群挂起主动分享与闲扯插嘴的静默冷却时长（分钟，默认 5 小时）",
     )
     min_delay_seconds: int = Field(
         default=45,
@@ -345,6 +355,18 @@ class EmbodiedConfig(PluginConfigBase):
         ge=0,
         le=120_000,
         description="两次现场 B 站搜索之间的短冷却间隔（毫秒）",
+    )
+    emoji_cooldown_seconds: int = Field(
+        default=600,
+        ge=0,
+        le=3_600,
+        description="普通群聊未显式被 @ 时，附加表情包之间的冷却秒数（默认 10 分钟，避免小图库高频兜底哭惨图）",
+    )
+    max_recall_per_turn: int = Field(
+        default=2,
+        ge=1,
+        le=8,
+        description="单次响应轮次中允许调用 recall_life 的最大次数，超出立即短路提示按已有印象简短回应",
     )
 
 

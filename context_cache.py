@@ -849,11 +849,11 @@ def format_replyer_topics_snippet(
         share_summary = str(getattr(active_share, "summary", "") or "").strip()[:100]
         share_react = str(getattr(active_share, "reaction", "") or "").strip()[:100]
         link_txt = f" 必带链接：{' '.join(share_links[:2])}" if share_links else ""
-        react_txt = f" 槽点/原句：{share_react}" if share_react else ""
+        react_txt = f" 参考点：{share_react}" if share_react else ""
         if share_summary or link_txt:
             lines.append(
                 f"【本轮主动分享必带素材】{share_summary}{react_txt}{link_txt}"
-                "（务必把链接发出来 + 1~2句短吐槽/热评原话 + 顺手配表情包，留白让大家自己点开看，严禁长篇概括！）"
+                "（决定发就只甩链接 + 1~2 句自然口语吐槽，勿写“热评：”前缀与时长简介，勿强配表情包，留白给大家自己点看！）"
             )
 
     vis_low = (target_visibility or "group").strip().lower()
@@ -886,7 +886,7 @@ def format_replyer_topics_snippet(
 
     if topic_lines:
         lines.append(
-            "【见闻原题与链接核对（若本次提及下列内容，严禁篡改作品名称、必须带上对应链接，且只说1~2句短吐槽/单个槽点+表情包，勿写长科普）】\n"
+            "【见闻原题与链接核对（若本次提及下列内容，严禁篡改作品名称、必须带上对应链接，且只说1~2句短吐槽，勿写长科普）】\n"
             + "\n".join(topic_lines)
         )
     return "\n".join(lines)
