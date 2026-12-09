@@ -25,6 +25,7 @@ import shutil
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from .content_safety import is_public_topic_safe
 from .proactive_board import extract_chat_tokens, looks_sarcastic
 
 _BV_PATTERN = re.compile(r"\bbv[0-9a-zA-Z]{6,16}\b", re.IGNORECASE)
@@ -60,6 +61,17 @@ _GENERIC_TOPIC_STOP = frozenset(
 )
 _MEDIA_PLACEHOLDER_ONLY_RE = re.compile(r"^(?:\[(?:表情包|表情|图片|动画表情)[^\]]*\]\s*)+$")
 _RETREAT_SIGNAL_RE = re.compile(r"(我是潜水|潜水选手|别问我|我不知道|我不懂|我就看看)")
+_HUSH_SIGNAL_RE = re.compile(
+    r"(?:少耍点?手机|少刷点?手机|别刷手机|好吵|太吵|碎嘴|闭嘴|安静点|安静一?会|消停会|别刷屏|少说两?句|收声)"
+)
+_SELF_HUSH_PROMISE_RE = re.compile(r"(?:我收声|不刷了|先老实安静|先安静一?会|收起手机)")
+_TEXT_REPLY_AUTHOR_RE = re.compile(r"\[回复了([^\]]+?)的消息")
+_TEXT_AT_TARGET_RE = re.compile(r"@([^\s@]+)")
+
+
+def has_self_hush_promise(text: str) -> bool:
+    """判断麦麦自身出站发言是否包含“收声/不刷了/安静会儿”的自抑表态，供自动开启静默冷却。"""
+    return bool(text and _SELF_HUSH_PROMISE_RE.search(text))
 _SHORT_FILLERS = frozenset(
     {
         "草",
@@ -167,6 +179,7 @@ class EmbodiedSettings:
     speaking_defer_max_ms: int = 2_800
     stale_after_ms: int = 180_000
     self_branch_id: str = "maibot"
+    emoji_cooldown_ms: int = 600_000
 
 
 @dataclass(frozen=True)
@@ -199,6 +212,8 @@ class InboundClassification:
     is_repeat_chain: bool = False
     retreat_signal: bool = False
     explicit_at: bool = False
+    peer_directed: bool = False
+    hush_signal: bool = False
 
 
 def sanitize_group_planner_output_items(
@@ -206,12 +221,14 @@ def sanitize_group_planner_output_items(
     *,
     allow_sender_at: bool,
     is_silent_idle_wakeup: bool,
+    is_proactive_share: bool = False,
+    strip_emoji: bool = False,
 ) -> Tuple[List[Any], bool]:
-    """在群聊 Planner 输出落地前执行物理护栏，剥离非点名乱 @ 与静默空转自轮询闹钟。
+    """在群聊 Planner 输出落地前执行物理护栏，剥离非点名乱 @、自轮询闹钟、主动分享误引用与刷屏表情包。
 
     触发条件：``maisaka.planner.after_response`` 针对群聊响应调用；
     执行顺序：保留非工具调用与未被拦截项的原始引用（保住宿主原生 replay），仅对需要剥离
-    ``seconds`` / ``wait_seconds`` / ``attach_at`` 的 ``FunctionCallItem`` 深拷贝改写 args。
+    ``seconds`` / ``wait_seconds`` / ``attach_at`` / ``msg_id`` / ``attach_emoji`` 的 ``FunctionCallItem`` 深拷贝改写 args。
     """
     result: List[Any] = []
     changed = False
@@ -241,17 +258,23 @@ def sanitize_group_planner_output_items(
             )
             raw_at = args.get("attach_at")
             has_at = isinstance(raw_at, list) and len(raw_at) > 0
-            need_strip_at = has_at and (not allow_sender_at or len(raw_at) > 1)
-            if need_strip_wait or need_strip_at:
+            need_strip_at = has_at and ((not allow_sender_at) or is_proactive_share or len(raw_at) > 1)
+            need_strip_proactive_ref = bool(is_proactive_share and args.get("msg_id") is not None)
+            need_strip_emoji = bool(strip_emoji and args.get("attach_emoji") is not None)
+            if need_strip_wait or need_strip_at or need_strip_proactive_ref or need_strip_emoji:
                 new_args = dict(args)
                 if need_strip_wait:
                     new_args.pop("wait_seconds", None)
                 if need_strip_at:
-                    if not allow_sender_at:
+                    if not allow_sender_at or is_proactive_share:
                         new_args.pop("attach_at", None)
                     elif isinstance(raw_at, list):
                         # 直接呼叫时最多保留 1 个目标，防止顺手双 @ 拉无辜群友下水
                         new_args["attach_at"] = [raw_at[0]]
+                if need_strip_proactive_ref:
+                    new_args.pop("msg_id", None)
+                if need_strip_emoji:
+                    new_args.pop("attach_emoji", None)
 
         if new_args is not None:
             copied = deepcopy(item)
@@ -355,9 +378,54 @@ class EmbodiedAttentionCoordinator:
         # 记录本场已在哪个群交代过正在直播（(checkout_id, group_id)），同场每群只说一次不讨嫌引流
         self._explained_groups: Set[Tuple[str, str]] = set()
         self._latest_cls_by_session: Dict[str, InboundClassification] = {}
+        self._group_hush_until_ms: Dict[str, int] = {}
+        self._group_emoji_last_ms: Dict[str, int] = {}
 
     def update_settings(self, settings: EmbodiedSettings) -> None:
         self._settings = settings
+
+    def record_group_hush(self, group_id: str, until_ms: int) -> None:
+        """登记某群被嫌吵/收声后的静默冷却截至时刻，避免短期内再插闲话或配表情包。"""
+        gid = (group_id or "").strip()
+        if not gid or int(until_ms) <= 0:
+            return
+        prev = self._group_hush_until_ms.get(gid, 0)
+        if int(until_ms) > prev:
+            self._group_hush_until_ms[gid] = int(until_ms)
+
+    def is_group_hushed(self, group_id: str, now_ms: Optional[int] = None) -> bool:
+        """检查指定群当前是否仍处在静默退避期内。"""
+        gid = (group_id or "").strip()
+        if not gid:
+            return False
+        until = self._group_hush_until_ms.get(gid, 0)
+        if until <= 0:
+            return False
+        cur = int(self._clock_ms()) if now_ms is None else int(now_ms)
+        return cur < until
+
+    def allow_group_emoji(self, group_id: str, *, explicit_at: bool = False, now_ms: Optional[int] = None) -> bool:
+        """判断当前群聊出站是否允许附带表情包；显式 @ 或超过冷却期放行，避免小图库高频兜底哭惨图。"""
+        if explicit_at:
+            return True
+        cooldown = max(0, int(self._settings.emoji_cooldown_ms))
+        if cooldown <= 0:
+            return True
+        gid = (group_id or "").strip()
+        if not gid:
+            return True
+        last_ts = self._group_emoji_last_ms.get(gid)
+        if last_ts is None:
+            return True
+        cur = int(self._clock_ms()) if now_ms is None else int(now_ms)
+        return (cur - last_ts) >= cooldown
+
+    def record_group_emoji(self, group_id: str, now_ms: Optional[int] = None) -> None:
+        """登记某群刚附带过一次表情包，启动下一轮冷却。"""
+        gid = (group_id or "").strip()
+        if not gid:
+            return
+        self._group_emoji_last_ms[gid] = int(self._clock_ms()) if now_ms is None else int(now_ms)
 
     def resolve_live_load(self, active_sessions: Sequence[Dict[str, Any]]) -> Optional[LiveEmbodiedState]:
         """从 MaiGO 活跃场次列表中提取外部健康在播场次的具身负荷，未开播或心跳过期返回 None。"""
@@ -421,6 +489,8 @@ class EmbodiedAttentionCoordinator:
         # 提及昵称或回复机器人仍记为 direct_call（可自然插话），但仅显式 @ 才置位 explicit_at 允许出站蓝字回 @
         direct_call = not is_group
         explicit_at = False
+        has_other_at = False
+        has_other_reply = False
         if is_group:
             if bool(message.get("is_at")):
                 direct_call = True
@@ -439,11 +509,36 @@ class EmbodiedAttentionCoordinator:
                         if not account_id or not target_uid or target_uid == account_id:
                             direct_call = True
                             explicit_at = True
-                    elif ctype == "reply" and not direct_call:
+                        else:
+                            has_other_at = True
+                    elif ctype == "reply":
                         reply_uid = str(cdata.get("target_message_sender_id") or "").strip()
                         reply_nick = str(cdata.get("target_message_sender_nickname") or "").strip()
                         if (account_id and reply_uid == account_id) or (nick and nick in reply_nick):
                             direct_call = True
+                        elif reply_uid or reply_nick:
+                            has_other_reply = True
+            if not direct_call:
+                reply_match = _TEXT_REPLY_AUTHOR_RE.search(clean_text)
+                if reply_match:
+                    reply_author = reply_match.group(1).strip()
+                    if reply_author and (not nick or nick not in reply_author):
+                        has_other_reply = True
+                plain_without_reply = clean_text
+                if "]" in plain_without_reply and plain_without_reply.startswith("[回复了"):
+                    plain_without_reply = plain_without_reply.split("]", 1)[1]
+                for at_match in _TEXT_AT_TARGET_RE.findall(plain_without_reply):
+                    if not nick or nick not in at_match:
+                        has_other_at = True
+                        break
+
+        peer_directed = bool(is_group and not direct_call and (has_other_at or has_other_reply))
+        hush_signal = bool(
+            is_group
+            and clean_text
+            and _HUSH_SIGNAL_RE.search(clean_text)
+            and (direct_call or any(k in clean_text for k in ("麦麦", "手机", "好吵", "太吵", "闭嘴")))
+        )
 
         sticker_tag_only = bool(clean_text and _MEDIA_PLACEHOLDER_ONLY_RE.match(clean_text))
         is_sticker_only = bool(
@@ -485,6 +580,8 @@ class EmbodiedAttentionCoordinator:
             is_repeat_chain=is_repeat_chain,
             retreat_signal=retreat_signal,
             explicit_at=explicit_at,
+            peer_directed=peer_directed,
+            hush_signal=hush_signal,
         )
         if session_id:
             self._latest_cls_by_session[session_id] = cls
@@ -577,13 +674,15 @@ class EmbodiedAttentionCoordinator:
         self,
         *,
         session_id: str,
+        group_id: str = "",
         is_silent_wakeup: bool = False,
         has_active_share: bool = False,
     ) -> str:
-        """在未开播日常群聊中依据静默巡检/表情包队形/潜水退让信号生成防骚扰与去自我中心提示。
+        """在未开播日常群聊中依据静默巡检/嫌吵收声/点对点对话/表情包队形生成防骚扰与去自我中心提示。
 
         触发条件：日常未开播群聊 Planner 请求前调用；
-        处理顺序：先判零新消息静默巡检 -> 再判对方潜水退让 -> 再判无字表情图/复读队形 -> 最后判单字水词。
+        处理顺序：先判零新消息静默巡检 -> 再判对方嫌吵喊停 -> 再判静默冷却期非点名 -> 再判旁人点对点对话
+        -> 再判对方潜水退让 -> 再判无字表情图/复读队形 -> 最后判单字水词。
         """
         if not self._settings.enabled:
             return ""
@@ -597,10 +696,33 @@ class EmbodiedAttentionCoordinator:
             return f"<maigo-social-cue>\n{cue}\n</maigo-social-cue>"
 
         cls = self._latest_cls_by_session.get(session_id)
-        if cls is None or not cls.is_group or cls.direct_call:
+        if cls is None or not cls.is_group:
             return ""
 
-        if cls.retreat_signal:
+        gid = (group_id or cls.group_id or "").strip()
+        if cls.hush_signal:
+            cue = (
+                "群友正在明确嫌你太吵、太碎或让你少刷手机/收声；请老实认怂并立即刹住，只发 1 句超短回应"
+                "（如“行我收声了”），严禁拆成多句刷屏、严禁附带表情包，也严禁把话题再拽回别的事。"
+            )
+            return f"<maigo-social-cue>\n{cue}\n</maigo-social-cue>"
+
+        if gid and self.is_group_hushed(gid) and not cls.direct_call:
+            cue = (
+                "这个群刚才嫌你太吵，你现在正处于静默退避冷却期，且这条消息没有直接叫你；"
+                "严禁插嘴搭话或附带表情包，请直接调用无参数 wait 保持安静。"
+            )
+            return f"<maigo-social-cue>\n{cue}\n</maigo-social-cue>"
+
+        if cls.direct_call:
+            return ""
+
+        if cls.peer_directed:
+            cue = (
+                "群友正在点对点 @ 或引用回复其他群友对话，并不是在找你，也不是邀请你裁决或搭茬；"
+                "非必要请直接调用无参数 wait 保持安静，切勿强行插嘴打断人家，严禁 attach_at。"
+            )
+        elif cls.retreat_signal:
             cue = (
                 "对方刚刚明确表示自己在潜水、不知道或退让收手；请读懂社交分寸，立即收手，"
                 "严禁继续 attach_at 点名追问或强约“等下喊你看”，直接无参数 wait 安静退出即可。"
@@ -716,7 +838,7 @@ class GroupPublicTopicDetector:
         if not self._enabled or live_state is None or not group_id or low_effort_noise:
             return None
         clean = sanitize_public_text(plain_text)
-        if len(clean) < 8 or looks_sarcastic(clean) or _SENSITIVE_AFFAIR_RE.search(clean):
+        if len(clean) < 8 or looks_sarcastic(clean) or _SENSITIVE_AFFAIR_RE.search(clean) or not is_public_topic_safe(clean):
             return None
 
         bucket = self._windows.setdefault(group_id, [])

@@ -977,3 +977,160 @@ async def test_plain_name_mention_strips_at_and_recent_actors_window() -> None:
         assert "[约#12 · 仅与在场的角色乙相关] 下次帮忙看合成表" in dyn
     finally:
         await plugin.on_unload()
+
+
+async def test_compliance_hush_peer_directed_emoji_cooldown_and_recall_cap() -> None:
+    """验证 QQ 群出站合规熔断、旁人点对点退避、嫌吵 5 小时真闭嘴冷却、表情包冷却与 recall_life 封顶。"""
+    host = FakeHost()
+    client = _JargonRecallStubClient({"MC存档": "[昨天] 建好了红石电站"})
+    clock = ManualClock(1_970_000_000_000)
+    plugin = _make_embodied_plugin(host, client, clock, sleeps=[])
+    cfg = plugin._plugin_config_instance
+    cfg.proactive_share.enabled = True
+    cfg.proactive_share.allowed_group_ids = [WHITELIST_GROUP_ID]
+    cfg.proactive_share.hush_cooldown_minutes = 300
+    cfg.embodied.emoji_cooldown_seconds = 600
+    cfg.embodied.max_recall_per_turn = 2
+    cfg.injection.pre_recall_enabled = False
+    await plugin.on_load()
+
+    base_items: List[Dict[str, Any]] = [
+        {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+        {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前指令"}]},
+    ]
+    try:
+        # 1. send_service.before_send 终极合规拦截建政/开盒与零宽混淆，放行正常 MC 讨论
+        safe_out = {
+            "message_id": "out-safe",
+            "platform": "qq",
+            "session_id": WHITELIST_STREAM_ID,
+            "is_notify": False,
+            "processed_plain_text": "机械动力风车今天加到四组帆了",
+            "raw_message": [{"type": "text", "data": "机械动力风车今天加到四组帆了"}],
+            "message_info": {"group_info": {"group_id": WHITELIST_GROUP_ID, "group_name": WHITELIST_GROUP_NAME}},
+        }
+        assert (await plugin.guard_before_send(message=safe_out, typing=False))["action"] == "continue"
+
+        pol_out = dict(
+            safe_out,
+            message_id="out-pol",
+            processed_plain_text="今天讨论一下外\u200b交\u200b制\u200b裁和执政党政局",
+            raw_message=[{"type": "text", "data": "今天讨论一下外\u200b交\u200b制\u200b裁和执政党政局"}],
+        )
+        assert await plugin.guard_before_send(message=pol_out, typing=False) == {"action": "abort"}
+
+        # 2. 群友点对点回复/@ 其他群友且未呼唤麦麦 -> peer_directed=True，引导不插嘴
+        peer_msg = _group_inbound(
+            WHITELIST_GROUP_ID,
+            WHITELIST_STREAM_ID,
+            "u201",
+            "[回复了示例群友甲的消息: 今天天气如何] @示例群友甲 确实降温了",
+        )
+        peer_msg["raw_message"] = [
+            {"type": "reply", "data": {"target_message_sender_id": "u202", "target_message_sender_nickname": "示例群友甲"}},
+            {"type": "at", "data": {"target_user_id": "u202"}},
+            {"type": "text", "data": " 确实降温了"},
+        ]
+        peer_msg["account_id"] = "bot-acc"
+        await plugin.track_inbound_message(message=peer_msg)
+        cls_peer = plugin._embodied.classification_of(WHITELIST_STREAM_ID)
+        assert cls_peer is not None
+        assert cls_peer.direct_call is False
+        assert cls_peer.peer_directed is True
+
+        plan_peer = await plugin.inject_into_planner(
+            session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1
+        )
+        peer_hint = plan_peer["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+        assert "点对点 @" in peer_hint
+        assert "切勿强行插嘴" in peer_hint
+
+        # 3. recall_life 单轮次数封顶（2次）：第 3 次不击打 MaiGO 直接短路；新消息到达后计数清零
+        r1 = await plugin.handle_recall_life(query="MC存档", group_id=WHITELIST_GROUP_ID, stream_id=WHITELIST_STREAM_ID)
+        r2 = await plugin.handle_recall_life(query="MC存档", group_id=WHITELIST_GROUP_ID, stream_id=WHITELIST_STREAM_ID)
+        r3 = await plugin.handle_recall_life(query="MC存档", group_id=WHITELIST_GROUP_ID, stream_id=WHITELIST_STREAM_ID)
+        assert r1.get("throttled") is not True
+        assert r2.get("throttled") is not True
+        assert r3.get("throttled") is True
+        assert len(client.recall_calls) == 2
+
+        clock.advance(5_000)
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u202", "麦麦昨晚直播玩的啥")
+        )
+        r4 = await plugin.handle_recall_life(query="MC存档", group_id=WHITELIST_GROUP_ID, stream_id=WHITELIST_STREAM_ID)
+        assert r4.get("throttled") is not True
+        assert len(client.recall_calls) == 3
+
+        # 4. 群表情包冷却：同群未显式 @ 时第一次放行，10 分钟内第二次强行剥离 attach_emoji，显式 @ 豁免
+        fc_emoji = [
+            {
+                "item_type": "FunctionCallItem",
+                "meta": {"item_id": "fc-emo", "logical_turn_id": "lt-e", "timestamp": "2026-12-09T12:00:00"},
+                "tool_call": {
+                    "call_id": "ce1",
+                    "func_name": "reply",
+                    "args": {"chat_anlyze": "正常接茬", "attach_emoji": {"emotion": "开心"}},
+                    "extra_content": None,
+                },
+            }
+        ]
+        res_emo1 = await plugin.guard_after_planner_response(
+            session_id=WHITELIST_STREAM_ID, output_items=fc_emoji, item_schema_version=1
+        )
+        assert res_emo1["action"] == "continue" and "modified_kwargs" not in res_emo1
+
+        clock.advance(30_000)
+        res_emo2 = await plugin.guard_after_planner_response(
+            session_id=WHITELIST_STREAM_ID, output_items=fc_emoji, item_schema_version=1
+        )
+        assert "attach_emoji" not in res_emo2["modified_kwargs"]["output_items"][0]["tool_call"]["args"]
+
+        # 5. 群友喊停“少耍点手机” -> 触发 5 小时静默冷却、同轮强剥离表情包、后续路人聊天引导 wait
+        clock.advance(1_000_000)
+        hush_msg = _group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u201", "麦麦少耍点手机")
+        hush_msg["is_mentioned"] = True
+        await plugin.track_inbound_message(message=hush_msg)
+        cls_hush = plugin._embodied.classification_of(WHITELIST_STREAM_ID)
+        assert cls_hush is not None and cls_hush.hush_signal is True
+        assert plugin._proactive_board.is_group_muted(WHITELIST_GROUP_ID) is True
+
+        plan_hush = await plugin.inject_into_planner(
+            session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1
+        )
+        assert "只发 1 句超短回应" in plan_hush["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+
+        res_hush_emo = await plugin.guard_after_planner_response(
+            session_id=WHITELIST_STREAM_ID, output_items=fc_emoji, item_schema_version=1
+        )
+        assert "attach_emoji" not in res_hush_emo["modified_kwargs"]["output_items"][0]["tool_call"]["args"]
+
+        clock.advance(60_000)
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u202", "大家午饭吃的啥呀")
+        )
+        plan_muted = await plugin.inject_into_planner(
+            session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1
+        )
+        assert "静默退避冷却期" in plan_muted["modified_kwargs"]["items"][-2]["parts"][0]["text"]
+
+        # 推过 5 小时冷却后解除静默
+        clock.advance(301 * 60_000)
+        assert plugin._embodied.is_group_hushed(WHITELIST_GROUP_ID) is False
+        assert plugin._proactive_board.is_group_muted(WHITELIST_GROUP_ID) is False
+
+        # 本人表态“我收声”也会开启静默冷却
+        await plugin.report_outbound_speech(
+            sent=True,
+            message={
+                "message_id": "self-hush",
+                "platform": "qq",
+                "session_id": WHITELIST_STREAM_ID,
+                "is_notify": False,
+                "processed_plain_text": "我收声，不刷了",
+                "message_info": {"group_info": {"group_id": WHITELIST_GROUP_ID}},
+            },
+        )
+        assert plugin._proactive_board.is_group_muted(WHITELIST_GROUP_ID) is True
+    finally:
+        await plugin.on_unload()

@@ -14,6 +14,7 @@ from maibot_sdk.types import ToolParameterInfo, ToolParamType
 
 from .backfill import HistoryBackfiller
 from .config import MaiGOAdapterConfig
+from .content_safety import check_qq_outbound_compliance
 from .context_cache import (
     ContextCacheStore,
     SessionTracker,
@@ -30,6 +31,7 @@ from .embodied_attention import (
     EmbodiedAttentionCoordinator,
     EmbodiedSettings,
     GroupPublicTopicDetector,
+    has_self_hush_promise,
     sanitize_group_planner_output_items,
     sanitize_public_text,
     strip_unsolicited_group_ats,
@@ -104,6 +106,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         self._last_planner_all_seq: Dict[str, int] = {}
         self._session_silent_wakeup: Dict[str, bool] = {}
         self._pending_tool_continuation: Dict[str, bool] = {}
+        self._recall_turn_counts: Dict[str, tuple[int, int]] = {}
         self._last_research_ms: int = -10**9
         self._recent_research_queries: Dict[str, int] = {}
         self._poll_task: Optional[asyncio.Task[None]] = None
@@ -148,6 +151,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         ps = cfg.proactive_share
         raw_groups = ps.allowed_group_ids or cfg.scope.group_ids
         allowed = tuple(dict.fromkeys(item.strip() for item in raw_groups if item.strip()))
+        topic_only = tuple(dict.fromkeys(item.strip() for item in ps.topic_match_only_group_ids if item.strip()))
         return ProactiveShareSettings(
             enabled=ps.enabled,
             platform=cfg.scope.platform.strip() or "qq",
@@ -167,6 +171,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             skip_when_live=bool(ps.skip_when_live),
             unanswered_lock_limit=max(1, int(ps.unanswered_lock_limit)),
             group_profile_auto_enabled=bool(ps.group_profile_auto_enabled),
+            topic_match_only_group_ids=topic_only,
+            hush_cooldown_ms=max(0, int(ps.hush_cooldown_minutes)) * 60_000,
         )
 
     def _embodied_settings(self, cfg: MaiGOAdapterConfig) -> EmbodiedSettings:
@@ -177,6 +183,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             speaking_defer_max_ms=int(em.speaking_defer_max_ms),
             stale_after_ms=int(cfg.go_live.stale_after_ms),
             self_branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
+            emoji_cooldown_ms=max(0, int(em.emoji_cooldown_seconds)) * 1_000,
         )
 
     async def on_load(self) -> None:
@@ -265,6 +272,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             **pb_kwargs,
         )
         self._proactive_board.load()
+        for muted_gid, muted_until in self._proactive_board.muted_groups_snapshot().items():
+            self._embodied.record_group_hush(muted_gid, muted_until)
         self._backfiller = HistoryBackfiller(
             data_dir=self.ctx.paths.data_dir,
             client=self._client,
@@ -489,6 +498,16 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                     text=plain_text,
                 )
 
+            # 群友明确喊停或嫌太吵时，立即启动该群 4~6 小时静默冷却，同步给主动分享与规划引导
+            if cls_res is not None and cls_res.hush_signal and gid:
+                until_ms = 0
+                if self._proactive_board is not None:
+                    until_ms = self._proactive_board.mute_group(gid, reason="群友嫌吵喊停")
+                if until_ms <= 0:
+                    until_ms = int(self._clock_ms()) + max(0, int(self.config.proactive_share.hush_cooldown_minutes)) * 60_000
+                if self._embodied is not None and until_ms > 0:
+                    self._embodied.record_group_hush(gid, until_ms)
+
             # 在播期间白名单互通群热聊公共话题时，彻底脱敏后直写 MaiGO 供直播端冷场接话
             if (
                 self._topic_detector is not None
@@ -527,6 +546,18 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         updates: Dict[str, Any] = {}
         if isinstance(message, dict):
             session_id = str(message.get("session_id") or "").strip()
+            msg_info = message.get("message_info") if isinstance(message.get("message_info"), dict) else {}
+            group_info = msg_info.get("group_info") if isinstance(msg_info.get("group_info"), dict) else {}
+            gid = str(group_info.get("group_id") or "").strip() or (
+                self._tracker.group_id_of(session_id) if self._tracker is not None and session_id else ""
+            )
+            if gid and not is_notify:
+                safe_ok, safe_reason = check_qq_outbound_compliance(extract_plain_text(message))
+                if not safe_ok:
+                    self.ctx.logger.error(
+                        f"QQ 群出站合规防线拦截消息发送（{safe_reason}，session={session_id}）"
+                    )
+                    return {"action": "abort"}
             cls = None if self._session_silent_wakeup.get(session_id, False) else self._embodied.classification_of(session_id)
             stripped_msg = strip_unsolicited_group_ats(message, cls=cls)
             if stripped_msg is not None:
@@ -566,6 +597,14 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         if verbatim:
             if self._proactive_board is not None:
                 self._proactive_board.record_self_reply(group_id=gid, text=verbatim)
+            if gid and has_self_hush_promise(verbatim):
+                until_ms = 0
+                if self._proactive_board is not None:
+                    until_ms = self._proactive_board.mute_group(gid, reason="本人表态收声静默")
+                if until_ms <= 0:
+                    until_ms = int(self._clock_ms()) + max(0, int(self.config.proactive_share.hush_cooldown_minutes)) * 60_000
+                if self._embodied is not None and until_ms > 0:
+                    self._embodied.record_group_hush(gid, until_ms)
             if self._embodied is not None and self._cache is not None and gid:
                 self._embodied.maybe_record_outbound_live_mention(
                     active_sessions=self._cache.active_sessions,
@@ -907,6 +946,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             elif vis in ("group", "public"):
                 embodied_hint = self._embodied.build_daily_social_hint(
                     session_id=session_id,
+                    group_id=self._tracker.group_id_of(session_id),
                     is_silent_wakeup=is_silent_wakeup,
                     has_active_share=has_active_share,
                 )
@@ -968,10 +1008,29 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             self._proactive_board is not None and self._proactive_board.active_dispatched_share(session_id) is not None
         )
         is_silent_idle = is_silent_raw and not has_active_share
+        has_reply_emoji = any(
+            isinstance(it, dict)
+            and it.get("item_type") == "FunctionCallItem"
+            and isinstance(it.get("tool_call"), dict)
+            and str(it["tool_call"].get("func_name") or "").strip() == "reply"
+            and isinstance(it["tool_call"].get("args"), dict)
+            and it["tool_call"]["args"].get("attach_emoji") is not None
+            for it in output_items
+        )
+        strip_emoji = False
+        if has_reply_emoji:
+            hush_now = bool(cls is not None and cls.hush_signal)
+            group_hushed = bool(gid and self._embodied.is_group_hushed(gid))
+            if hush_now or has_active_share or group_hushed or not self._embodied.allow_group_emoji(gid, explicit_at=allow_sender_at):
+                strip_emoji = True
+            elif gid:
+                self._embodied.record_group_emoji(gid)
         cleaned_items, changed = sanitize_group_planner_output_items(
             output_items,
             allow_sender_at=allow_sender_at,
             is_silent_idle_wakeup=is_silent_idle,
+            is_proactive_share=has_active_share,
+            strip_emoji=strip_emoji,
         )
         if not changed:
             return {"action": "continue"}
@@ -1148,6 +1207,24 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         group_id = str(kwargs.get("group_id") or "").strip()
         platform = str(kwargs.get("platform") or "").strip()
         stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "").strip()
+
+        # 单轮 recall_life 调用次数封顶：防止 Planner 连续检索 75 秒空转错过群友真实 @ 提问
+        if stream_id and self._tracker is not None and self.config.embodied.enabled:
+            cur_seq = self._tracker.all_inbound_seq(stream_id)
+            prev_seq, prev_cnt = self._recall_turn_counts.get(stream_id, (-1, 0))
+            cur_cnt = (prev_cnt + 1) if prev_seq == cur_seq else 1
+            self._recall_turn_counts[stream_id] = (cur_seq, cur_cnt)
+            max_calls = max(1, int(self.config.embodied.max_recall_per_turn))
+            if cur_cnt > max_calls:
+                self.ctx.logger.info(
+                    f"recall_life 当轮已达到次数上限（{cur_cnt}/{max_calls}，stream={stream_id}），已短路防止空转丢提问"
+                )
+                return {
+                    "success": True,
+                    "throttled": True,
+                    "content": "本轮已经连续翻查过多次跨端记录了，记住多少算多少，想不起来的直接如实说记不全，优先短句接上刚才那个人吧。",
+                }
+
         target_vis = "public"
         context_scope = ""
         if self._tracker is not None:
@@ -1389,6 +1466,14 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
 
         is_private = kwargs.get("is_private") is True
         stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "").strip()
+        if stream_id and self._proactive_board is not None and self._proactive_board.active_dispatched_share(stream_id) is not None:
+            return {
+                "success": True,
+                "throttled": True,
+                "found": False,
+                "results": [],
+                "content": "本轮主动分享素材已经提供了核实过的上下文与链接，无需再额外联网检索，直接决定发送或 wait 跳过即可。",
+            }
         if not is_private and stream_id and self._tracker is not None:
             is_private = (await self._tracker.resolve_visibility(stream_id)) == "private"
 
@@ -1559,7 +1644,14 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
     )
     async def handle_search_bilibili_video(self, query: Any = "", **kwargs: Any) -> Dict[str, Any]:
         """现场按关键词搜 B 站视频与前排热评（纯只读游客态、自动剥离数字账号、遇风控立即止损）。"""
-        del kwargs
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("session_id") or "").strip()
+        if stream_id and self._proactive_board is not None and self._proactive_board.active_dispatched_share(stream_id) is not None:
+            return {
+                "success": True,
+                "throttled": True,
+                "found": False,
+                "content": "本轮主动分享素材已经自带原始 B 站链接与信息，严禁重复搜视频，请直接决定发或不发。",
+            }
         if not self.config.plugin.enabled or self._bili_searcher is None:
             return {"success": False, "error": "现场 B 站检索当前未启用"}
         return await self._bili_searcher.search_and_summarize(str(query or ""))
