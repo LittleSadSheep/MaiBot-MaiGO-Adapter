@@ -198,6 +198,7 @@ class InboundClassification:
     is_sticker_only: bool = False
     is_repeat_chain: bool = False
     retreat_signal: bool = False
+    explicit_at: bool = False
 
 
 def sanitize_group_planner_output_items(
@@ -270,7 +271,7 @@ def strip_unsolicited_group_ats(
     """在 ``send_service.before_send`` 兜底剥离群聊出站消息中的无端 @ 组件并同步清理纯文本前导空格。
 
     触发条件：群聊非通知消息出站前调用；
-    执行顺序：仅当近期入站消息明确直接呼叫麦麦且有发送者 ID 时，最多放行 1 个指向该呼叫者的 ``at``，
+    执行顺序：仅当近期入站消息显式 ``@`` 呼叫麦麦且有发送者 ID 时，最多放行 1 个指向该呼叫者的 ``at``，
     其余 ``at`` 一律剔除；若未发生剔除或剔除后消息组件为空则原样放行以免破坏发送契约。
     """
     if not isinstance(message, dict) or bool(message.get("is_notify", False)):
@@ -283,7 +284,7 @@ def strip_unsolicited_group_ats(
     if not isinstance(raw_comps, list) or not raw_comps:
         return None
 
-    allow_uid = cls.sender_id.strip() if (cls is not None and cls.direct_call and cls.sender_id.strip()) else ""
+    allow_uid = cls.sender_id.strip() if (cls is not None and cls.explicit_at and cls.sender_id.strip()) else ""
     kept_allowed_at = False
     kept_comps: List[Any] = []
     removed_targets: List[Tuple[str, str, str]] = []
@@ -417,31 +418,32 @@ class EmbodiedAttentionCoordinator:
 
         clean_text = " ".join((plain_text or "").split()).strip()
         nick = (bot_nickname or "").strip()
+        # 提及昵称或回复机器人仍记为 direct_call（可自然插话），但仅显式 @ 才置位 explicit_at 允许出站蓝字回 @
         direct_call = not is_group
-        if not direct_call:
-            if bool(message.get("is_mentioned")) or bool(message.get("is_at")):
+        explicit_at = False
+        if is_group:
+            if bool(message.get("is_at")):
                 direct_call = True
-            elif nick and nick in clean_text:
+                explicit_at = True
+            if bool(message.get("is_mentioned")) or (nick and nick in clean_text):
                 direct_call = True
-            else:
-                raw_comps = message.get("raw_message")
-                if isinstance(raw_comps, list):
-                    for comp in raw_comps:
-                        if not isinstance(comp, dict):
-                            continue
-                        ctype = str(comp.get("type") or "").strip().lower()
-                        cdata = comp.get("data") if isinstance(comp.get("data"), dict) else {}
-                        if ctype == "at":
-                            target_uid = str(cdata.get("target_user_id") or "").strip()
-                            if not account_id or not target_uid or target_uid == account_id:
-                                direct_call = True
-                                break
-                        elif ctype == "reply":
-                            reply_uid = str(cdata.get("target_message_sender_id") or "").strip()
-                            reply_nick = str(cdata.get("target_message_sender_nickname") or "").strip()
-                            if (account_id and reply_uid == account_id) or (nick and nick in reply_nick):
-                                direct_call = True
-                                break
+            raw_comps = message.get("raw_message")
+            if isinstance(raw_comps, list):
+                for comp in raw_comps:
+                    if not isinstance(comp, dict):
+                        continue
+                    ctype = str(comp.get("type") or "").strip().lower()
+                    cdata = comp.get("data") if isinstance(comp.get("data"), dict) else {}
+                    if ctype == "at":
+                        target_uid = str(cdata.get("target_user_id") or "").strip()
+                        if not account_id or not target_uid or target_uid == account_id:
+                            direct_call = True
+                            explicit_at = True
+                    elif ctype == "reply" and not direct_call:
+                        reply_uid = str(cdata.get("target_message_sender_id") or "").strip()
+                        reply_nick = str(cdata.get("target_message_sender_nickname") or "").strip()
+                        if (account_id and reply_uid == account_id) or (nick and nick in reply_nick):
+                            direct_call = True
 
         sticker_tag_only = bool(clean_text and _MEDIA_PLACEHOLDER_ONLY_RE.match(clean_text))
         is_sticker_only = bool(
@@ -482,6 +484,7 @@ class EmbodiedAttentionCoordinator:
             is_sticker_only=is_sticker_only,
             is_repeat_chain=is_repeat_chain,
             retreat_signal=retreat_signal,
+            explicit_at=explicit_at,
         )
         if session_id:
             self._latest_cls_by_session[session_id] = cls

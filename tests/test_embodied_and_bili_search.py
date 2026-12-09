@@ -868,3 +868,112 @@ async def test_group_at_guardrails_keep_caller_only_and_strip_unsolicited_before
         assert await plugin.guard_before_send(message=notify_msg, typing=False) == {"action": "continue"}
     finally:
         await plugin.on_unload()
+
+
+async def test_plain_name_mention_strips_at_and_recent_actors_window() -> None:
+    """验证句中纯喊名字不放行蓝字 @、raw at 组件仍放行、活跃发言人收紧至 3 分钟窗口及约定对象署名。"""
+    host = FakeHost()
+    client = _JargonRecallStubClient({})
+    clock = ManualClock(1_960_000_000_000)
+    plugin = _make_embodied_plugin(host, client, clock, sleeps=[])
+    await plugin.on_load()
+
+    base_items: List[Dict[str, Any]] = [
+        {"item_type": "SystemMessageItem", "parts": [{"type": "text", "text": "系统人设"}]},
+        {"item_type": "UserMessageItem", "parts": [{"type": "text", "text": "当前时刻指令"}]},
+    ]
+    try:
+        # 1. 句中纯提起名字（is_mentioned=True 但 is_at=False）-> direct_call=True 而 explicit_at=False，前后双钩子均剥离 @
+        mention_msg = _group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u201", "你们要不要试试麦麦特配置")
+        mention_msg["is_mentioned"] = True
+        mention_msg["is_at"] = False
+        await plugin.track_inbound_message(message=mention_msg)
+
+        cls_mention = plugin._embodied.classification_of(WHITELIST_STREAM_ID)
+        assert cls_mention is not None
+        assert cls_mention.direct_call is True
+        assert cls_mention.explicit_at is False
+
+        await plugin.inject_into_planner(session_id=WHITELIST_STREAM_ID, items=base_items, item_schema_version=1)
+        out_with_at = [
+            {
+                "item_type": "FunctionCallItem",
+                "meta": {"item_id": "fc-mention", "logical_turn_id": "lt-m", "timestamp": "2026-12-09T11:00:00"},
+                "tool_call": {
+                    "call_id": "cm1",
+                    "func_name": "reply",
+                    "args": {"chat_anlyze": "顺手搭话", "attach_at": ["m-u201"]},
+                    "extra_content": None,
+                },
+            }
+        ]
+        res_mention = await plugin.guard_after_planner_response(
+            session_id=WHITELIST_STREAM_ID, output_items=out_with_at, item_schema_version=1
+        )
+        cleaned_args = res_mention["modified_kwargs"]["output_items"][0]["tool_call"]["args"]
+        assert not cleaned_args.get("attach_at")
+
+        outbound_at_msg = {
+            "message_id": "out-plain-mention",
+            "platform": "qq",
+            "session_id": WHITELIST_STREAM_ID,
+            "is_notify": False,
+            "processed_plain_text": "@群友甲 来试试看",
+            "raw_message": [
+                {"type": "at", "data": {"target_user_id": "u201", "target_user_nickname": "群友甲", "target_user_cardname": "群友甲"}},
+                {"type": "text", "data": " 来试试看"},
+            ],
+            "message_info": {
+                "group_info": {"group_id": WHITELIST_GROUP_ID, "group_name": WHITELIST_GROUP_NAME},
+                "user_info": {"user_id": "bot", "user_nickname": "麦麦"},
+            },
+        }
+        bs_mention = await plugin.guard_before_send(message=outbound_at_msg, typing=False)
+        stripped = bs_mention["modified_kwargs"]["message"]
+        assert all(c.get("type") != "at" for c in stripped["raw_message"])
+        assert stripped["processed_plain_text"] == "来试试看"
+
+        # 2. raw_message 携带指向机器人的显式 at 组件（哪怕 is_at 未置位）-> explicit_at=True，放行回 @ 呼叫者
+        raw_at_msg = _group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u201", "@麦麦 看看")
+        raw_at_msg["account_id"] = "bot-acc"
+        raw_at_msg["is_mentioned"] = True
+        raw_at_msg["is_at"] = False
+        raw_at_msg["raw_message"] = [
+            {"type": "at", "data": {"target_user_id": "bot-acc"}},
+            {"type": "text", "data": " 看看"},
+        ]
+        await plugin.track_inbound_message(message=raw_at_msg)
+        cls_raw_at = plugin._embodied.classification_of(WHITELIST_STREAM_ID)
+        assert cls_raw_at is not None and cls_raw_at.explicit_at is True
+
+        res_raw_at = await plugin.guard_after_planner_response(
+            session_id=WHITELIST_STREAM_ID, output_items=out_with_at, item_schema_version=1
+        )
+        assert res_raw_at["action"] == "continue"
+
+        # 3. 活跃发言人 3 分钟窗口与人数上限（最多 2 人，超龄旧成员不再触发个人约定）
+        clock.advance(200_000)
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u202", "路人乙冒泡")
+        )
+        assert plugin._tracker.recent_actors_param(WHITELIST_STREAM_ID) == "qq:u202"
+
+        clock.advance(10_000)
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u203", "角色丙紧接着说话")
+        )
+        assert plugin._tracker.recent_actors_param(WHITELIST_STREAM_ID) == "qq:u203,qq:u202"
+
+        clock.advance(10_000)
+        await plugin.track_inbound_message(
+            message=_group_inbound(WHITELIST_GROUP_ID, WHITELIST_STREAM_ID, "u204", "角色丁也发一句")
+        )
+        assert plugin._tracker.recent_actors_param(WHITELIST_STREAM_ID) == "qq:u204,qq:u203"
+
+        # 4. 动态约定块对已绑对象的条目标注“仅与在场的XX相关”
+        dyn = plugin_mod.format_dynamic_block(
+            open_promises=[{"id": 12, "content": "下次帮忙看合成表", "target_person_name": "角色乙"}]
+        )
+        assert "[约#12 · 仅与在场的角色乙相关] 下次帮忙看合成表" in dyn
+    finally:
+        await plugin.on_unload()

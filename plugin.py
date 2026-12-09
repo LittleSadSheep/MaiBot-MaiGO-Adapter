@@ -962,7 +962,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
 
         is_silent_raw = bool(self._session_silent_wakeup.get(session_id, False))
         cls = self._embodied.classification_of(session_id)
-        allow_sender_at = bool(cls is not None and cls.direct_call and not is_silent_raw)
+        # 仅群友显式 @ 麦麦时才放行回 @（单纯句中提到名字如“麦麦”可自然搭话但不带出站蓝字艾特）
+        allow_sender_at = bool(cls is not None and cls.explicit_at and not is_silent_raw)
         has_active_share = bool(
             self._proactive_board is not None and self._proactive_board.active_dispatched_share(session_id) is not None
         )

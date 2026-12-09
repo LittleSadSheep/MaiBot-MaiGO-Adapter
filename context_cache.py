@@ -319,10 +319,26 @@ class SessionTracker:
                 return gid
         return None
 
-    def recent_actors_param(self, session_id: str, *, limit: int = 4) -> str:
-        """构造传给 ``GET /api/v1/views/context`` 的 ``active_actors`` 查询参数。"""
-        actors = [a for a in self._recent_actors.get(session_id, ()) if not a.forgotten][:limit]
-        return ",".join(f"{a.platform}:{a.external_id}" for a in actors)
+    def recent_actors_param(
+        self,
+        session_id: str,
+        *,
+        limit: int = 2,
+        max_age_ms: int = 180_000,
+    ) -> str:
+        """构造传给 ``GET /api/v1/views/context`` 的 ``active_actors`` 查询参数。
+
+        仅保留当前会话最近 3 分钟内实际发言的少数活跃对象（并始终保留最新 1 位触发者），
+        防止很久前退场的群友一直触发跨端熟人卡片与私人约定投放。
+        """
+        cutoff_ms = int(self._clock_ms()) - max(0, int(max_age_ms))
+        kept: List[TrackedActor] = []
+        for idx, actor in enumerate(a for a in self._recent_actors.get(session_id, ()) if not a.forgotten):
+            if idx == 0 or int(actor.last_seen_ms) >= cutoff_ms:
+                kept.append(actor)
+            if len(kept) >= max(1, int(limit)):
+                break
+        return ",".join(f"{a.platform}:{a.external_id}" for a in kept)
 
     def recent_outbound_actors(self, session_id: str, *, limit: int = 3) -> List[Dict[str, str]]:
         """构造出站事件信封携带的近期非遗忘交互对象列表。"""
@@ -740,7 +756,13 @@ def format_dynamic_block(
         for prom in open_promises[:5]:
             content = str(prom.get("content") or "").strip()
             if content:
-                plines.append(f"- [约#{prom.get('id')}] {content}")
+                target_name = str(prom.get("target_person_name") or "").strip()
+                label = (
+                    f"约#{prom.get('id')} · 仅与在场的{target_name}相关"
+                    if target_name
+                    else f"约#{prom.get('id')}"
+                )
+                plines.append(f"- [{label}] {content}")
         if len(plines) > 1:
             sections.append("\n".join(plines))
     if not sections:
