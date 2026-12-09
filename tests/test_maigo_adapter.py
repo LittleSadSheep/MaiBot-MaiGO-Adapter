@@ -1354,8 +1354,23 @@ async def test_minecraft_session_tool_whitelist_outcomes_and_game_presence() -> 
         assert len(client.command_calls) == 1
         req = client.command_calls[0]
         assert req["target_branch"] == "maicraft"
+        # 校验请求体严格落在 MaiGO BranchCommandIn 合法平铺字段集内，防止未知嵌套键触发 HTTP 422
+        allowed_keys = {
+            "source_branch",
+            "action",
+            "reason",
+            "requester",
+            "source_scope",
+            "visibility",
+            "wait_ms",
+            "ttl_ms",
+        }
+        assert set(req["payload"].keys()) <= allowed_keys
+        assert "payload" not in req["payload"]
         assert req["payload"]["action"] == "wake"
         assert req["payload"]["requester"] == "老熟人甲"
+        assert req["payload"]["source_scope"] == f"group:{WHITELIST_GROUP_ID}"
+        assert req["payload"]["visibility"] == "group"
         assert req["payload"]["wait_ms"] == 8_000
 
         # 3. 10 秒短冷却内重复调用 wake 被温和节流，不二次打穿 MaiGO
@@ -1438,5 +1453,19 @@ async def test_minecraft_session_tool_whitelist_outcomes_and_game_presence() -> 
         assert slept["success"] is True
         assert slept["outcome"] == "slept"
         assert "优雅下线" in slept["content"]
+
+        # 7. 私聊触发时 visibility 与 source_scope 按私聊归属平铺上送
+        clock.advance(12_000)
+        priv = await plugin.handle_minecraft_session(
+            reason="私聊确认下线",
+            action="sleep",
+            is_private=True,
+            stream_id="priv-user-1",
+        )
+        assert priv["success"] is True
+        priv_payload = client.command_calls[-1]["payload"]
+        assert set(priv_payload.keys()) <= allowed_keys
+        assert priv_payload["source_scope"] == "private:priv-user-1"
+        assert priv_payload["visibility"] == "private"
     finally:
         await plugin.on_unload()

@@ -1501,12 +1501,15 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                     "error": "当前群未开启联动控制 Minecraft 上下线，请告诉对方现在没法从这个群直接上号。",
                 }
             source_scope = f"group:{group_id}"
+            vis = "group"
         elif is_private:
             if not settings.allow_private:
                 return {"success": False, "error": "当前私聊未开启联动控制 Minecraft 上下线。"}
             source_scope = f"private:{stream_id}" if stream_id else ""
+            vis = "private"
         else:
             source_scope = f"stream:{stream_id}" if stream_id else ""
+            vis = "group"
 
         # 短冷却防同轮重复触发两次 wake/sleep
         now_ms = int(self._clock_ms())
@@ -1527,14 +1530,16 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             req_name = self._tracker.last_inbound_actor_name(stream_id)
 
         branch_id = (self.config.server.branch_id or "maibot").strip().lower()
+        # 按 MaiGO BranchCommandIn 严格字段（extra="forbid"）平铺请求体，避免未知嵌套键触发 422
         payload: Dict[str, Any] = {
             "source_branch": branch_id,
             "action": clean_action,
             "reason": clean_reason[:240],
             "requester": req_name[:64],
+            "source_scope": source_scope[:256],
+            "visibility": vis,
             "wait_ms": 8_000,
             "ttl_ms": 30_000,
-            "payload": {"source_scope": source_scope},
         }
         try:
             res = await self._client.dispatch_branch_command("maicraft", payload, timeout_ms=11_000)
