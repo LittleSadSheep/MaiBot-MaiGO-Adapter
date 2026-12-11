@@ -683,6 +683,73 @@ async def test_go_live_announces_at_prelive_and_does_not_repeat_on_live() -> Non
         await plugin.on_unload()
 
 
+async def test_go_live_skips_maintenance_and_resets_timer_if_prelive_skipped_early() -> None:
+    """维护阶段不触发开播喊人；候场未及确认即转正式开播时，从正式开播时刻重新算满 delay_ms。"""
+    host = FakeHost()
+    clock = ManualClock(start_ms=30_000_000)
+    client = _StubMaiGOClient()
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: client, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config(notify_groups=[NOTIFY_GROUP_ID], delay_ms=300_000)
+    await plugin.on_load()
+
+    try:
+        # 1. 处于维护态（即便已开播超过 5 分钟）不得发开播喊人
+        client.context_by_vis["group"]["active_sessions"] = [
+            {
+                "checkout_id": "chk-maint-1",
+                "branch_id": "amaidesu",
+                "external_session_id": "99",
+                "title": "维护场",
+                "platform": "bilibili",
+                "room_id": "9002",
+                "started_at_ms": 30_000_000 - 400_000,
+                "last_heartbeat_ms": 30_000_000,
+                "phase": "maintenance",
+            }
+        ]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 0
+
+        # 2. 候场只等 2 秒（未满 5 秒确认窗口）即手动转正式开播，并把 started_at_ms 更新为正式时刻
+        client.context_by_vis["group"]["active_sessions"] = [
+            {
+                "checkout_id": "chk-early-live",
+                "branch_id": "amaidesu",
+                "external_session_id": "prelive-30",
+                "title": "早开场",
+                "platform": "bilibili",
+                "room_id": "9003",
+                "started_at_ms": clock.now_ms,
+                "last_heartbeat_ms": clock.now_ms,
+                "phase": "prelive",
+            }
+        ]
+        clock.advance(2_000)
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 0
+
+        live_start = clock.now_ms
+        session = client.context_by_vis["group"]["active_sessions"][0]
+        session["phase"] = "live"
+        session["external_session_id"] = "100"
+        session["started_at_ms"] = live_start
+        session["last_heartbeat_ms"] = live_start
+        # 正式开播刚过去 299 秒（虽加上候场 2 秒超过 300 秒，但正式阶段未满 300 秒）：不喊
+        clock.advance(299_000)
+        session["last_heartbeat_ms"] = clock.now_ms
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 0
+
+        # 再过 1 秒正式播满 300 秒：此刻才喊
+        clock.advance(1_000)
+        session["last_heartbeat_ms"] = clock.now_ms
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+    finally:
+        await plugin.on_unload()
+
+
 async def test_recall_life_tool_and_real_http_loopback_server() -> None:
     # 1. 先起一个轻量标准库环回 HTTP 服务器验证 HttpMaiGOClient 真实鉴权与 JSON 通信
     server_hits: List[str] = []

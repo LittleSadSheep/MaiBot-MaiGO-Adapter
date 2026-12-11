@@ -148,19 +148,27 @@ class GoLiveAnnouncer:
                 continue
             if now - heartbeat_ms > settings.stale_after_ms:
                 continue
-            # 计时从这一场直播的真正开播时刻算起，不因主播端中途换会话而重置；同一场只喊一次
-            show_started_ms = self._show_started_ms(sess, started_ms, heartbeat_ms)
-            show_id = f"show:{self._show_key(sess)}@{show_started_ms}"
-            if show_id in self._announced:
-                continue
-            # 候场倒计时（prelive）：观众还没入场，主播在做准备，确认极短窗口后立即喊人；
-            # 正式直播（live）仍按原稳定时长延迟。候场与正式开播共用同一 checkout_id，
-            # 候场已喊过后正式开播在开头的防重检查处就被拦下，不会再喊第二遍。
             phase = str(sess.get("phase") or "live").strip().lower()
-            delay_ms = settings.prelive_confirm_ms if phase == "prelive" else settings.delay_ms
-            elapsed_ms = now - show_started_ms
-            if elapsed_ms < delay_ms:
+            # 直播中临时维护期不触发开播喊人（此时在修问题，并非刚开播）
+            if phase == "maintenance":
                 continue
+            if phase == "prelive":
+                # 候场阶段不提前写入 _shows 的正式开播起点：若候场未满确认窗口就提前转正式开播，
+                # 正式开播从真实开播时刻重新计时；只有候场确认喊出后才补记同一场次以防后续换会话重喊
+                elapsed_ms = now - started_ms
+                if elapsed_ms < settings.prelive_confirm_ms:
+                    continue
+                show_started_ms = self._show_started_ms(sess, started_ms, heartbeat_ms)
+                show_id = f"show:{self._show_key(sess)}@{show_started_ms}"
+            else:
+                # 计时从这一场直播的真正开播时刻算起，不因主播端中途换会话而重置；同一场只喊一次
+                show_started_ms = self._show_started_ms(sess, started_ms, heartbeat_ms)
+                show_id = f"show:{self._show_key(sess)}@{show_started_ms}"
+                if show_id in self._announced:
+                    continue
+                elapsed_ms = now - show_started_ms
+                if elapsed_ms < settings.delay_ms:
+                    continue
 
             # 先落盘防重入，避免发通知过程中失败重入刷屏
             self._remember(checkout_id, show_id)
