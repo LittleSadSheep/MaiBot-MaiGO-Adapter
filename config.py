@@ -388,6 +388,30 @@ class EmbodiedConfig(PluginConfigBase):
     )
 
 
+class LinkGuardConfig(PluginConfigBase):
+    """出站链接守卫：只放行有出处的链接，并限制同群连续发链接。"""
+
+    __ui_label__ = "出站链接守卫"
+
+    enabled: bool = Field(default=True, description="是否拦截上下文里从未出现过的链接（防模型凭记忆编造网址）")
+    known_ttl_minutes: int = Field(
+        default=720,
+        ge=10,
+        le=10_080,
+        description="一条链接从出现在群聊、见闻、联网查证结果里起，多久内允许被引用（分钟，默认 12 小时）",
+    )
+    group_link_cooldown_minutes: int = Field(
+        default=20,
+        ge=0,
+        le=1_440,
+        description="同一群两次带链接发言之间的最小间隔（分钟）；对方明确点名索要链接时不受限；0 表示不限制",
+    )
+    allowed_url_prefixes: List[str] = Field(
+        default_factory=list,
+        description="始终放行的链接前缀（如自己的直播间主页地址），不要求先在上下文里出现过",
+    )
+
+
 class MaiGOAdapterConfig(PluginConfigBase):
     """MaiBot-MaiGO-Adapter 顶层配置根。"""
 
@@ -402,3 +426,4 @@ class MaiGOAdapterConfig(PluginConfigBase):
     proactive_share: ProactiveShareConfig = Field(default_factory=ProactiveShareConfig)
     research: ResearchConfig = Field(default_factory=ResearchConfig)
     embodied: EmbodiedConfig = Field(default_factory=EmbodiedConfig)
+    link_guard: LinkGuardConfig = Field(default_factory=LinkGuardConfig)
