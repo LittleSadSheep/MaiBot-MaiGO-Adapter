@@ -42,6 +42,9 @@ class GoLiveSettings:
     platform: str = "qq"
     self_branch_id: str = "maibot"
     delay_ms: int = 300_000
+    # 候场倒计时阶段只需极短确认即可喊人：此时观众还没入场，早喊才能把人叫来；
+    # 正式开播仍走 delay_ms，避免刚开播网络抖动时误喊。
+    prelive_confirm_ms: int = 5_000
     stale_after_ms: int = 180_000
     room_url: str = ""
 
@@ -145,18 +148,23 @@ class GoLiveAnnouncer:
                 continue
             if now - heartbeat_ms > settings.stale_after_ms:
                 continue
-            # 计时从这一场直播的真正开播时刻算起，不因主播端中途换会话而重置；同一场只喚一次
+            # 计时从这一场直播的真正开播时刻算起，不因主播端中途换会话而重置；同一场只喊一次
             show_started_ms = self._show_started_ms(sess, started_ms, heartbeat_ms)
             show_id = f"show:{self._show_key(sess)}@{show_started_ms}"
             if show_id in self._announced:
                 continue
+            # 候场倒计时（prelive）：观众还没入场，主播在做准备，确认极短窗口后立即喊人；
+            # 正式直播（live）仍按原稳定时长延迟。候场与正式开播共用同一 checkout_id，
+            # 候场已喊过后正式开播在开头的防重检查处就被拦下，不会再喊第二遍。
+            phase = str(sess.get("phase") or "live").strip().lower()
+            delay_ms = settings.prelive_confirm_ms if phase == "prelive" else settings.delay_ms
             elapsed_ms = now - show_started_ms
-            if elapsed_ms < settings.delay_ms:
+            if elapsed_ms < delay_ms:
                 continue
 
             # 先落盘防重入，避免发通知过程中失败重入刷屏
             self._remember(checkout_id, show_id)
-            prompt = self._build_request_text(sess, elapsed_ms)
+            prompt = self._build_request_text(sess, elapsed_ms, now_ms=now, phase=phase)
             for gid in settings.group_ids:
                 try:
                     await self._notify_group(gid, prompt, checkout_id=checkout_id)
@@ -165,13 +173,27 @@ class GoLiveAnnouncer:
             triggered.append(checkout_id)
         return triggered
 
-    def _build_request_text(self, sess: Dict[str, Any], elapsed_ms: int) -> str:
+    def _build_request_text(self, sess: Dict[str, Any], elapsed_ms: int, *, now_ms: int, phase: str) -> str:
         title = str(sess.get("title") or "").strip()
         title_part = f"《{title}》" if title else ""
         plat = _platform_label(str(sess.get("platform") or ""))
         where = f"在{plat}" if plat else ""
-        url = build_room_url(str(sess.get("platform") or ""), str(sess.get("room_id") or ""), self._settings.room_url)
+        # 直播端自报的 stream_url 优先（原样透传，不经模型脱敏），缺失时按房间号规则拼
+        url = str(sess.get("stream_url") or "").strip() or build_room_url(
+            str(sess.get("platform") or ""), str(sess.get("room_id") or ""), self._settings.room_url
+        )
         link = f"，直播间 {url}" if url else ""
+        if phase == "prelive":
+            ends_ms = int(sess.get("countdown_ends_at_ms") or 0)
+            if ends_ms > 0:
+                remain_min = max(1, round((ends_ms - now_ms) / 60_000))
+                timing = f"约 {remain_min} 分钟后正式开始"
+            else:
+                timing = "马上就要正式开始"
+            return (
+                f"直播那边的你{where}准备开播{title_part}{link}，{timing}。"
+                "用你自己的语气在群里喊大家来看直播。\n这件事请一定在群里说到。"
+            )
         minutes = max(1, round(elapsed_ms / 60_000))
         return (
             f"直播那边的你{where}开播了{title_part}{link}，已经稳定播了约 {minutes} 分钟。"

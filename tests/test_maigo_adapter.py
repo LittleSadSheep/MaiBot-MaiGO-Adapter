@@ -636,6 +636,53 @@ async def test_go_live_counts_from_show_start_across_session_handover() -> None:
         await plugin.on_unload()
 
 
+async def test_go_live_announces_at_prelive_and_does_not_repeat_on_live() -> None:
+    """候场倒计时阶段短确认即可喊人，转正式直播后同一场次不再喊第二遍。"""
+    host = FakeHost()
+    clock = ManualClock(start_ms=20_000_000)
+    client = _StubMaiGOClient()
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: client, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config(notify_groups=[NOTIFY_GROUP_ID], delay_ms=300_000)
+    await plugin.on_load()
+
+    try:
+        client.context_by_vis["group"]["active_sessions"] = [
+            {
+                "checkout_id": "chk-prelive-9",
+                "branch_id": "amaidesu",
+                "external_session_id": "prelive-20",
+                "title": "周末晚间杂谈",
+                "platform": "bilibili",
+                "room_id": "9001",
+                "segment_title": "",
+                "started_at_ms": 20_000_000,
+                "last_heartbeat_ms": 20_000_000,
+                "phase": "prelive",
+                "countdown_ends_at_ms": 20_000_000 + 300_000,
+                "stream_url": "https://live.bilibili.com/12345678",
+            }
+        ]
+        # 候场只等极短确认窗口（默认 5 秒），不必等满 5 分钟
+        clock.advance(10_000)
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+        call = host.trigger_calls[0]
+        assert "准备开播" in call["intent"]
+        assert "https://live.bilibili.com/12345678" in call["intent"]
+
+        # 倒计时结束转正式直播：同一 checkout_id 已喊过，不得重复喊人
+        clock.advance(290_000)
+        session = client.context_by_vis["group"]["active_sessions"][0]
+        session["phase"] = "live"
+        session["last_heartbeat_ms"] = clock.now_ms
+        session["countdown_ends_at_ms"] = None
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+    finally:
+        await plugin.on_unload()
+
+
 async def test_recall_life_tool_and_real_http_loopback_server() -> None:
     # 1. 先起一个轻量标准库环回 HTTP 服务器验证 HttpMaiGOClient 真实鉴权与 JSON 通信
     server_hits: List[str] = []

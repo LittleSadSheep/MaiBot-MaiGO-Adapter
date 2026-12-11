@@ -115,6 +115,14 @@ class GoLiveNotifyConfig(PluginConfigBase):
         ge=0,
         description="直播开启并连续维持健康心跳多久后才去群里喊人（毫秒，默认 5 分钟）",
     )
+    prelive_confirm_ms: int = Field(
+        default=5_000,
+        ge=0,
+        description=(
+            "检测到直播端处于候场倒计时（prelive）时，确认稳定多久就立即喊人（毫秒）；"
+            "此时观众还没入场，早喊才能把人叫来。正式开播仍走上面的稳定延迟"
+        ),
+    )
     stale_after_ms: int = Field(
         default=180_000,
         ge=5_000,

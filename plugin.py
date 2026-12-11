@@ -139,6 +139,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             platform=cfg.scope.platform.strip() or "qq",
             self_branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
             delay_ms=cfg.go_live.delay_ms,
+            prelive_confirm_ms=cfg.go_live.prelive_confirm_ms,
             stale_after_ms=cfg.go_live.stale_after_ms,
             room_url=cfg.go_live.room_url.strip(),
         )
