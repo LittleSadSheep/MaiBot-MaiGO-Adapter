@@ -566,6 +566,76 @@ async def test_go_live_delay_announcement_and_persistence() -> None:
         await plugin.on_unload()
 
 
+async def test_go_live_counts_from_show_start_across_session_handover() -> None:
+    """同一场直播中途换会话时，稳定时长从这一场的真正开播时刻算起，且同一场只喊一次。"""
+    host = FakeHost()
+    clock = ManualClock(start_ms=10_000_000)
+    client = _StubMaiGOClient()
+    plugin = plugin_mod.MaiGOAdapterPlugin(client_factory=lambda _cfg: client, clock_ms=clock, start_background=False)
+    plugin._ctx = host.make_context()
+    plugin._plugin_config_instance = _make_config(notify_groups=[NOTIFY_GROUP_ID], delay_ms=300_000)
+    await plugin.on_load()
+
+    def _session(checkout_id: str, started_ms: int, *, title: str = "沿海造灯塔") -> Dict[str, Any]:
+        return {
+            "checkout_id": checkout_id,
+            "branch_id": "amaidesu",
+            "title": title,
+            "platform": "bilibili",
+            "room_id": "9001",
+            "started_at_ms": started_ms,
+            "last_heartbeat_ms": clock.now_ms,
+        }
+
+    try:
+        # 第一个会话播了 2 分 50 秒：不到 5 分钟，不喊人
+        client.context_by_vis["group"]["active_sessions"] = [_session("chk-A", 10_000_000)]
+        clock.advance(60_000)
+        await plugin.refresh_once()
+        clock.advance(110_000)
+        client.context_by_vis["group"]["active_sessions"] = [_session("chk-A", 10_000_000)]
+        await plugin.refresh_once()
+        assert host.trigger_calls == []
+
+        # 主播端换成第二个会话（同一场直播、紧接着开始）：这一场已播 3 分 20 秒，仍不喊人
+        client.context_by_vis["group"]["active_sessions"] = [_session("chk-B", 10_170_000)]
+        clock.advance(30_000)
+        await plugin.refresh_once()
+        assert host.trigger_calls == []
+
+        # 这一场总共播满 5 分钟（第二个会话才播了 2 分多）就应该喊人，而不是等第二个会话自己满 5 分钟
+        clock.advance(100_000)
+        client.context_by_vis["group"]["active_sessions"] = [_session("chk-B", 10_170_000)]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+
+        # 又换成第三个会话：同一场不重复喊
+        clock.advance(60_000)
+        client.context_by_vis["group"]["active_sessions"] = [_session("chk-C", clock.now_ms - 5_000)]
+        await plugin.refresh_once()
+        clock.advance(400_000)
+        client.context_by_vis["group"]["active_sessions"] = [_session("chk-C", 10_000_000 + 360_000 - 5_000)]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+
+        # 隔了很久之后同名的新一场：不能沿用旧场的起点，要从自己开播算起
+        clock.advance(30 * 60_000)
+        new_start = clock.now_ms
+        client.context_by_vis["group"]["active_sessions"] = [_session("chk-D", new_start)]
+        clock.advance(120_000)
+        client.context_by_vis["group"]["active_sessions"] = [_session("chk-D", new_start)]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+
+        # 新一场自己播满 5 分钟之后，会照常再喊一次
+        clock.advance(200_000)
+        client.context_by_vis["group"]["active_sessions"] = [_session("chk-D", new_start)]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 2
+    finally:
+        await plugin.on_unload()
+
+
 async def test_recall_life_tool_and_real_http_loopback_server() -> None:
     # 1. 先起一个轻量标准库环回 HTTP 服务器验证 HttpMaiGOClient 真实鉴权与 JSON 通信
     server_hits: List[str] = []

@@ -11,6 +11,9 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _KEEP_ANNOUNCED = 50
+# 同一场直播里上一个会话结束到下一个会话开始的间隔不超过这个值，就视为同一场接着播，不重新计时
+_SHOW_MERGE_GAP_MS = 10 * 60_000
+_KEEP_SHOWS = 20
 _PLATFORM_NAMES = {"bilibili": "B站", "douyin": "抖音", "youtube": "YouTube", "twitch": "Twitch"}
 
 
@@ -68,6 +71,8 @@ class GoLiveAnnouncer:
         self._clock_ms = clock_ms
         self._on_group_notified = on_group_notified
         self._announced: List[str] = []
+        # “哪一场直播”的计时起点：场次键 -> (这一场最早开始时刻, 最近一次见到心跳的时刻)
+        self._shows: Dict[str, Tuple[int, int]] = {}
 
     def update_settings(self, settings: GoLiveSettings) -> None:
         self._settings = settings
@@ -79,9 +84,44 @@ class GoLiveAnnouncer:
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
             self._announced = [str(item) for item in (raw.get("announced") or [])]
+            for key, pair in (raw.get("shows") or {}).items():
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    self._shows[str(key)] = (int(pair[0]), int(pair[1]))
         except Exception as exc:
             self._logger.error(f"读取开播喊人记录失败（{self._state_path}），从空记录开始: {exc}")
             self._announced = []
+            self._shows = {}
+
+    @staticmethod
+    def _show_key(sess: Dict[str, Any]) -> str:
+        """同一场直播的身份：同一分支、平台、房间与场次标题（直播中途换会话时这几项不变）。"""
+        parts = ("branch_id", "platform", "room_id", "title")
+        return "|".join(str(sess.get(name) or "").strip().lower() for name in parts)
+
+    def _show_started_ms(self, sess: Dict[str, Any], started_ms: int, heartbeat_ms: int) -> int:
+        """返回这一场直播真正的开播时刻。
+
+        触发条件：每轮检查到一个在播会话时调用。
+        处理顺序：按场次键查上一个会话记录 -> 衡接得上（间隔不超过合并阈值）就沿用最早的开始时刻 -> 否则从当前会话重新计。
+        原因：主播端在同一场直播里会换会话（例如开场后几分钟切换编号），若按每个会话各自计时，“稳定播满 5 分钟”
+        会被重置，只喚人的动作就被拖到群友已经手动转发之后。
+        """
+        key = self._show_key(sess)
+        prev = self._shows.get(key)
+        if prev is not None and prev[0] <= started_ms and started_ms - prev[1] <= _SHOW_MERGE_GAP_MS:
+            first_ms = prev[0]
+            last_seen_ms = max(prev[1], heartbeat_ms)
+        else:
+            first_ms = started_ms
+            last_seen_ms = heartbeat_ms
+        self._shows[key] = (first_ms, last_seen_ms)
+        if len(self._shows) > _KEEP_SHOWS:
+            newest = sorted(self._shows.items(), key=lambda kv: kv[1][1], reverse=True)[:_KEEP_SHOWS]
+            self._shows = dict(newest)
+        # 新的一场出现时立刻落盘，插件在开播中途重启也不会丢掉这场的起始时刻
+        if prev is None or prev[0] != first_ms:
+            self._save_state()
+        return first_ms
 
     async def observe_and_tick(self, active_sessions: Sequence[Dict[str, Any]]) -> List[str]:
         """检查在播列表并对达标且未喊过的外部场次触发延迟开播通知，返回本次触发的场次标识。"""
@@ -105,12 +145,17 @@ class GoLiveAnnouncer:
                 continue
             if now - heartbeat_ms > settings.stale_after_ms:
                 continue
-            elapsed_ms = now - started_ms
+            # 计时从这一场直播的真正开播时刻算起，不因主播端中途换会话而重置；同一场只喚一次
+            show_started_ms = self._show_started_ms(sess, started_ms, heartbeat_ms)
+            show_id = f"show:{self._show_key(sess)}@{show_started_ms}"
+            if show_id in self._announced:
+                continue
+            elapsed_ms = now - show_started_ms
             if elapsed_ms < settings.delay_ms:
                 continue
 
             # 先落盘防重入，避免发通知过程中失败重入刷屏
-            self._remember(checkout_id)
+            self._remember(checkout_id, show_id)
             prompt = self._build_request_text(sess, elapsed_ms)
             for gid in settings.group_ids:
                 try:
@@ -153,15 +198,24 @@ class GoLiveAnnouncer:
         else:
             self._logger.warning(f"跨端开播喊人未被宿主受理（群 {group_id}）: {res}")
 
-    def _remember(self, checkout_id: str) -> None:
+    def _remember(self, checkout_id: str, show_id: str = "") -> None:
         self._announced.append(checkout_id)
+        if show_id:
+            self._announced.append(show_id)
         del self._announced[:-_KEEP_ANNOUNCED]
+        self._save_state()
+
+    def _save_state(self) -> None:
         if self._state_path is None:
             return
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"announced": self._announced}, ensure_ascii=False), encoding="utf-8")
+            payload = {
+                "announced": self._announced,
+                "shows": {key: list(pair) for key, pair in self._shows.items()},
+            }
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self._state_path)
         except OSError as exc:
             self._logger.error(f"保存开播喊人记录失败（{self._state_path}）: {exc}")
