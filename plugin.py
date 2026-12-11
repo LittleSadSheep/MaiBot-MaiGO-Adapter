@@ -38,7 +38,6 @@ from .embodied_attention import (
 )
 from .go_live import GoLiveAnnouncer, GoLiveSettings
 from .hermes_search import HermesRunnerFn, HermesWebSearcher
-from .link_guard import LinkGuard, asks_for_link
 from .maigo_client import HttpMaiGOClient, MaiGOClient, MaiGOClientError
 from .proactive_board import ProactiveBoardDispatcher, ProactiveShareSettings
 from .signal_dispatcher import SignalDispatcher, SignalDispatchSettings
@@ -48,8 +47,6 @@ _CONTEXT_ITEM_SCHEMA_VERSION = 1
 _PRE_RECALL_CACHE_TTL_MS = 60_000
 # 刚联网查证到的链接只在这段时间内交给回复器引用，过了就当作不再相关
 _LOOKUP_LINK_TTL_MS = 5 * 60_000
-# 这些条目是真实的聊天、系统任务与工具结果，里面出现的链接才算“有出处”
-_LINK_SOURCE_ITEM_TYPES = frozenset({"UserMessageItem", "SystemMessageItem", "FunctionCallOutputItem"})
 _RECALL_META_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
 _RECALL_MISS_MARKERS = ("未检索到", "没有找到", "暂无", "未查到", "未命中")
 
@@ -104,7 +101,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         self._topic_detector: Optional[GroupPublicTopicDetector] = None
         self._bili_searcher: Optional[BiliVideoSearcher] = None
         self._hermes_searcher: Optional[HermesWebSearcher] = None
-        self._link_guard: Optional[LinkGuard] = None
         self._backfiller: Optional[HistoryBackfiller] = None
         self._speech_buffer: Optional[SpeechWindowBuffer] = None
         self._last_pre_recall: Dict[str, tuple[int, str]] = {}
@@ -198,20 +194,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             emoji_cooldown_ms=max(0, int(em.emoji_cooldown_seconds)) * 1_000,
         )
 
-    def _link_guard_kwargs(self, cfg: MaiGOAdapterConfig) -> Dict[str, Any]:
-        """把链接守卫配置转成构造/热更新参数；自家直播间地址始终放行。"""
-        lg = cfg.link_guard
-        prefixes = [item.strip() for item in lg.allowed_url_prefixes if item.strip()]
-        room_url = cfg.go_live.room_url.strip()
-        if room_url:
-            prefixes.append(room_url)
-        return {
-            "enabled": bool(lg.enabled),
-            "known_ttl_ms": max(1, int(lg.known_ttl_minutes)) * 60_000,
-            "group_link_cooldown_ms": max(0, int(lg.group_link_cooldown_minutes)) * 60_000,
-            "allowed_url_prefixes": prefixes,
-        }
-
     async def on_load(self) -> None:
         """初始化 HTTP 客户端、作用域追踪器、持久化缓存并按需开启后台同步循环。"""
         cfg = self.config
@@ -298,7 +280,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             **pb_kwargs,
         )
         self._proactive_board.load()
-        self._link_guard = LinkGuard(clock_ms=self._clock_ms, **self._link_guard_kwargs(cfg))
         for muted_gid, muted_until in self._proactive_board.muted_groups_snapshot().items():
             self._embodied.record_group_hush(muted_gid, muted_until)
         self._backfiller = HistoryBackfiller(
@@ -389,8 +370,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             self._signal_dispatcher.update_settings(self._relay_settings(cfg))
         if self._proactive_board is not None:
             self._proactive_board.update_settings(self._proactive_share_settings(cfg))
-        if self._link_guard is not None:
-            self._link_guard.update(**self._link_guard_kwargs(cfg))
         if self._client is not None:
             await self._client.close()
         self._client = self._build_client(cfg)
@@ -416,25 +395,8 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 db_path=cfg.backfill.db_path,
             )
 
-    def _record_known_links_from_items(self, items: Sequence[Any]) -> None:
-        """登记规划请求里真实消息、系统任务与工具结果中出现的链接，麦麦自己的推理与草稿不算出处。"""
-        if self._link_guard is None or not self._link_guard.enabled:
-            return
-        for item in items:
-            if not isinstance(item, dict) or item.get("item_type") not in _LINK_SOURCE_ITEM_TYPES:
-                continue
-            chunks: List[str] = []
-            for part in item.get("parts") or ():
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    chunks.append(part["text"])
-            output = item.get("output")
-            if isinstance(output, str):
-                chunks.append(output)
-            if chunks:
-                self._link_guard.record_text("\n".join(chunks))
-
     def _remember_lookup_links(self, stream_id: str, items: Sequence[Any]) -> None:
-        """把联网查证拿到的链接记为有出处，并暂存给该会话的回复器直接引用。"""
+        """把联网查证拿到的链接暂存给该会话的回复器直接引用。"""
         pairs: List[tuple[str, str]] = []
         for entry in items:
             if not isinstance(entry, dict):
@@ -444,8 +406,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
                 pairs.append((str(entry.get("title") or "").strip()[:60], url))
         if not pairs:
             return
-        if self._link_guard is not None:
-            self._link_guard.record_urls(url for _title, url in pairs)
         sid = (stream_id or "").strip()
         if sid:
             self._recent_lookup_links[sid] = (int(self._clock_ms()), pairs[:4])
@@ -460,27 +420,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             self._recent_lookup_links.pop(session_id, None)
             return []
         return list(pairs)
-
-    def _outbound_link_block_reason(self, message: Any) -> str:
-        """判断一条待发消息要不要被链接守卫拦下；放行返回空串，拦下返回原因。"""
-        if not self.config.plugin.enabled or self._link_guard is None or not isinstance(message, dict):
-            return ""
-        if bool(message.get("is_notify", False)):
-            return ""
-        plain = extract_plain_text(message)
-        if not plain or "http" not in plain.lower():
-            return ""
-        session_id = str(message.get("session_id") or "").strip()
-        msg_info = message.get("message_info") if isinstance(message.get("message_info"), dict) else {}
-        group_info = msg_info.get("group_info") if isinstance(msg_info.get("group_info"), dict) else {}
-        gid = str(group_info.get("group_id") or "").strip()
-        if not gid and self._tracker is not None and session_id:
-            gid = self._tracker.group_id_of(session_id)
-        # 对方刚明确索要链接时，同群链接冷却不拦，但没有出处的链接依旧不放行
-        asked = bool(
-            self._tracker is not None and session_id and asks_for_link(self._tracker.last_inbound_query(session_id))
-        )
-        return self._link_guard.check_outbound(plain, group_id=gid, asked_for_link=asked) or ""
 
     async def flush_pending_tasks(self) -> None:
         """立即刷出会话窗口缓冲区并等待在途异步事件上报任务全部结束（卸载与确定性测试使用）。"""
@@ -568,9 +507,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             prev_raw = self._tracker.last_inbound_query(session_id) if session_id else ""
             self._tracker.record_inbound(message)
             plain_text = extract_plain_text(message)
-            # 群友或私聊对象发来的链接都算有出处，之后麦麦转述或回应时可以引用
-            if self._link_guard is not None and plain_text:
-                self._link_guard.record_text(plain_text)
             msg_info = message.get("message_info")
             group_info = msg_info.get("group_info") if isinstance(msg_info, dict) else None
             user_info = msg_info.get("user_info") if isinstance(msg_info, dict) else None
@@ -635,11 +571,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         description="群聊出站物理净空无端 @ 组件 + 直播期说话-打字单核避让",
     )
     async def guard_before_send(self, **kwargs: Any) -> Dict[str, Any]:
-        # 先过链接守卫：链接没有出处、或同群刚发过链接，整条拦下不发
-        block_reason = self._outbound_link_block_reason(kwargs.get("message"))
-        if block_reason:
-            self.ctx.logger.error(f"出站链接守卫拦截消息发送：{block_reason}")
-            return {"action": "abort"}
         if not self.config.plugin.enabled or not self.config.embodied.enabled:
             return {"action": "continue"}
         if self._embodied is None or self._cache is None:
@@ -695,8 +626,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             else self._tracker.group_id_of(session_id)
         )
         verbatim = extract_plain_text(message)
-        if verbatim and self._link_guard is not None:
-            self._link_guard.note_outbound_sent(verbatim, group_id=gid)
 
         # 不管是否在冷启动或非白名单群，成功发出真实聊天后即更新单核忙碌节律、核销待确认分享、登记防复读并记录在播交代账本
         if verbatim:
@@ -915,10 +844,6 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
         description="规划前置：注入稳定位慢层简报（含工具分工提示）与末尾快层动态、熟人名片及高置信度自动预召回",
     )
     async def inject_into_planner(self, **kwargs: Any) -> Dict[str, Any]:
-        # 本轮规划能看到的群聊消息、主动任务与工具结果里的链接都有出处；先登记，再决定是否注入
-        planner_items = kwargs.get("items")
-        if self.config.plugin.enabled and isinstance(planner_items, list):
-            self._record_known_links_from_items(planner_items)
         if not self.config.plugin.enabled or not self.config.injection.inject_planner:
             return {"action": "continue"}
         if self._tracker is None or self._cache is None:
