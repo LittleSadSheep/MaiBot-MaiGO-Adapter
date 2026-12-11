@@ -28,7 +28,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .content_safety import check_proactive_share_safety
-from .context_cache import SessionTracker
+from .context_cache import SessionTracker, is_in_quiet_hours
 
 _KEEP_SEEN_IDS = 300
 _MAX_RECENT_GROUP_MSGS = 24
@@ -229,8 +229,12 @@ class ProactiveShareSettings:
     self_branch_id: str = "maibot"
     allowed_group_ids: Tuple[str, ...] = ()
     stash_ttl_ms: int = 300 * 60 * 1000
-    quiet_start_hour: int = 1
-    quiet_end_hour: int = 9
+    quiet_start_hour: int = 0
+    quiet_start_minute: int = 0
+    quiet_end_hour: int = 8
+    quiet_end_minute: int = 30
+    # 冷群暖场（没人在聊相关话题、纯找机会冒泡）的最晚小时；到点后只允许话题撞车时接茬
+    cold_group_latest_hour: int = 23
     timezone_offset_hours: int = 8
     group_cooldown_ms: int = 180 * 60 * 1000
     daily_limit: int = 3
@@ -337,6 +341,8 @@ class GroupRuntimeState:
     """单个白名单群的实时气氛、冷却、无人回应计数、近期出站摘要与高置信度滚动主题。"""
 
     last_human_ms: int = 0
+    # 最近一条真人消息是否带有文字；只有表情包/图片的收尾说明群里已经没人在聊，不能当成适合暖场
+    last_human_has_text: bool = True
     last_shared_ms: int = 0
     unanswered_shares: int = 0
     confident_topics: List[str] = field(default_factory=list)
@@ -471,15 +477,15 @@ class ProactiveBoardDispatcher:
         return datetime.fromtimestamp(ts_ms / 1000.0, tz=tz)
 
     def _is_quiet_hours(self, ts_ms: int) -> bool:
-        """判断当前本地时刻是否落在深夜免打扰区间（支持跨零点配置）。"""
-        start = self._settings.quiet_start_hour
-        end = self._settings.quiet_end_hour
-        if start == end:
-            return False
-        hour = self._local_dt(ts_ms).hour
-        if start < end:
-            return start <= hour < end
-        return hour >= start or hour < end
+        """判断当前本地时刻是否落在深夜免打扰区间（精确到分钟，支持跨零点配置）。"""
+        return is_in_quiet_hours(
+            ts_ms,
+            start_hour=self._settings.quiet_start_hour,
+            start_minute=self._settings.quiet_start_minute,
+            end_hour=self._settings.quiet_end_hour,
+            end_minute=self._settings.quiet_end_minute,
+            tz_offset_hours=self._settings.timezone_offset_hours,
+        )
 
     def _rollover_daily_counter(self, ts_ms: int) -> None:
         day_key = self._local_dt(ts_ms).strftime("%Y-%m-%d")
@@ -575,6 +581,9 @@ class ProactiveBoardDispatcher:
         # 只要群里有真人再次发言，立即解除冷场自说自话锁
         st.unanswered_shares = 0
         clean_text = " ".join((text or "").split()).strip()
+        # 去掉表情包/图片/引用头/@ 之后还剩文字，才算真正在聊天；纯表情包收尾不算
+        bare_text = _AT_MENTION_RE.sub(" ", _MEDIA_TAG_RE.sub(" ", _REPLY_HEADER_RE.sub(" ", clean_text))).strip()
+        st.last_human_has_text = bool(bare_text)
         if clean_text:
             st.recent_messages.append((now_ms, (sender_id or "").strip(), clean_text[:160]))
             if len(st.recent_messages) > _MAX_RECENT_GROUP_MSGS:
@@ -868,6 +877,13 @@ class ProactiveBoardDispatcher:
         if group_id in self._settings.topic_match_only_group_ids:
             return None
 
+        # 路径 A2 前置：群里最后只剩表情包、或已过当天暖场截止时刻，说明大家要么没在聊、要么该休息了，
+        # 此时再主动冒泡只会吓到人，只保留上面的话题撞车接茬
+        if st.last_human_ms > 0 and not st.last_human_has_text:
+            return None
+        if self._local_dt(now_ms).hour >= self._settings.cold_group_latest_hour:
+            return None
+
         # 路径 A2：冷群暖场窗口（安静超过 cold_group_min_idle_minutes；冷启动尚无记录时仅兜底允许）
         idle_ms = (now_ms - st.last_human_ms) if st.last_human_ms > 0 else self._settings.cold_group_min_idle_ms
         if idle_ms < self._settings.cold_group_min_idle_ms:
@@ -891,7 +907,10 @@ class ProactiveBoardDispatcher:
         group_topics: Sequence[str],
         recent_chat_lines: Sequence[str] = (),
     ) -> str:
-        """构造「一句话吐槽 + 原始链接」的自然主动发声提示，并将最终否决权交给 Maisaka。"""
+        """构造主动分享的发声提示：只交代素材事实与原始链接，说什么、怎么说交给 Maisaka 按当下群聊语境自行决定。
+
+        刻意不传板上预写的反应与槽点：预写台词会被原样复述，三层提示里出现同一句话是“人机感”的主要来源。
+        """
         where = _SOURCE_LABELS.get(share.source_branch, "网上")
         link_block = ""
         if share.links:
@@ -899,11 +918,10 @@ class ProactiveBoardDispatcher:
             url = primary["url"]
             title = primary.get("title") or ""
             link_block = f"\n原始链接：{url}" + (f"（{title}）" if title else "")
-        react_line = f"\n你当时顺手的想法：{share.reaction}" if share.reaction else ""
         scene_hint = (
-            "看群里大家最近刚好聊到相近话题，如果觉得顺手可以顺势接一嘴把链接甩出来。"
+            "看群里大家最近刚好聊到相近话题，如果觉得顺手可以顺势提一嘴。"
             if mode == "topic_match"
-            else "群里这会儿比较安静，如果觉得这群里的大家会感兴趣，可以随手冒个泡分享一下。"
+            else "群里这会儿比较安静，如果觉得这群里的大家会感兴趣，可以随手提一下。"
         )
         profile_line = (
             f"\n（该群近期较常聊的方向：{', '.join(group_topics)}；若群风向已变以最新聊天记录为准）"
@@ -914,16 +932,14 @@ class ProactiveBoardDispatcher:
         if recent_chat_lines:
             rehearsal_block = "\n【该群最近 10 分钟在场对话脉络】\n" + "\n".join(recent_chat_lines)
         return (
-            f"你刚才空闲刷{where}时顺手看到一个内容：{share.summary}{react_line}{link_block}\n"
+            f"你刚才空闲刷{where}时顺手看到一个内容：{share.summary}{link_block}\n"
             f"{scene_hint}{profile_line}{rehearsal_block}\n"
-            "【表达与把关要求（留白式真人搬运）】\n"
-            "1. 先扫一眼上面最近群聊氛围做一次反应预演：如果是纯搞笑水视频/整活方言片段、群里根本不感兴趣或近期被嫌太闹腾，"
-            "以及正在严肃讨论正事或有人反串踩雷，就直接跳过什么都不发（无参数 wait），绝不当复读傻乐机器人；\n"
-            "2. **严禁引用旧消息与重复搜索**：决定发出时 `reply` 的 `msg_id` 必须留空（绝不能引用自己或群友过去的旧消息/旧表情包），"
-            "且链接与上下文已给齐，切勿再调用 `search_bilibili_video` 或 `lookup_unknown_topic`；\n"
-            "3. **有链接必先甩链接** + 1~2 句真实群友随口吐槽（可直接复述名场面原句或顺手跨梗接一句，"
-            "严禁替群友梳理事件时间线与技术全过程，绝不写“热评：……”前缀、不写视频时长建议和简介，"
-            "也不刻意硬配表情包、也不要发封面图，刻意留白让大家自己点开看）。"
+            "【发不发、怎么发由你判断】\n"
+            "1. 先看一眼上面的群聊氛围，做个预演：内容跟群里的兴趣对不上、群里正在认真讨论别的事、"
+            "或者近期有人嫌你吵，就什么都不发（无参数 wait）；\n"
+            "2. 决定发时 `reply` 的 `msg_id` 留空，不引用任何旧消息；链接和背景已经给齐，不用再调用搜索或查证工具；\n"
+            "3. 话怎么说完全按你此刻的心情和这个群的语气来，像顺口跟熟人提一件刚看到的事；"
+            "链接只能用上面给出的那一个，不要自己补别的网址。"
         )
 
     async def _resolve_group_to_stream(self, group_id: str) -> Optional[str]:

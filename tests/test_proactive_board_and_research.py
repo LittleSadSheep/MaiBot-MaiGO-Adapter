@@ -205,10 +205,10 @@ async def test_stash_random_delay_topic_match_cold_group_and_single_target() -> 
         assert call["reason"] == "maigo_board_share"
         assert call["metadata"]["mode"] == "topic_match"
         assert url in call["intent"]
-        assert "不要发封面图" in call["intent"]
-        assert "直接跳过什么都不发" in call["intent"]
-        assert "名场面原句" in call["intent"]
-        assert "跨梗" in call["intent"]
+        assert "就什么都不发" in call["intent"]
+        # 板上预写的反应不再往下传，避免被原样复述
+        assert "这套电线排布简直抽象艺术" not in call["intent"]
+        assert "你当时顺手的想法" not in call["intent"]
         assert "群友A：最近格雷科技模组的供电线路又炸了" in call["intent"]
         assert plugin._proactive_board.stash_size == 0
         # 模拟 Maisaka 通过预演实际把这条主动分享发出群聊，核销待确认凭证
@@ -594,15 +594,18 @@ async def test_reply_header_stripped_echo_dedup_and_active_share_replyer_handoff
         await plugin.refresh_once()
         assert len(host.trigger_calls) == 1
         intent = host.trigger_calls[0]["intent"]
-        assert "留白式真人搬运" in intent
-        assert "有链接必先甩链接" in intent
-        assert "严禁替群友梳理事件时间线" in intent
+        assert "【发不发、怎么发由你判断】" in intent
+        assert "有链接必先甩链接" not in intent
+        assert "256种可能直接爆破下得了" not in intent
 
         rep1 = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="")
         rep1_txt = rep1["modified_kwargs"]["extra_prompt"]
-        assert "【本轮主动分享必带素材】" in rep1_txt
+        assert "【本轮主动分享素材】" in rep1_txt
         assert "https://example.invalid/post/incident-99" in rep1_txt
-        assert "256种可能直接爆破下得了" in rep1_txt
+        # 回复器拿到的只有事实与链接，没有预写的参考点或槽点
+        assert "256种可能直接爆破下得了" not in rep1_txt
+        assert "参考点" not in rep1_txt
+        assert "槽点" not in rep1_txt
 
         # 真实发出消息后，挂起的本轮主动分享素材应清零，不串扰下一轮普通回复
         plugin._proactive_board.record_self_reply(
@@ -610,7 +613,7 @@ async def test_reply_header_stripped_echo_dedup_and_active_share_replyer_handoff
             text="https://example.invalid/post/incident-99 256种可能直接爆破下得了",
         )
         rep2 = await plugin.inject_into_replyer(session_id=WHITELIST_STREAM_ID, extra_prompt="")
-        assert "【本轮主动分享必带素材】" not in rep2["modified_kwargs"]["extra_prompt"]
+        assert "【本轮主动分享素材】" not in rep2["modified_kwargs"]["extra_prompt"]
     finally:
         await plugin.on_unload()
 

@@ -62,7 +62,7 @@ _GENERIC_TOPIC_STOP = frozenset(
 _MEDIA_PLACEHOLDER_ONLY_RE = re.compile(r"^(?:\[(?:表情包|表情|图片|动画表情)[^\]]*\]\s*)+$")
 _RETREAT_SIGNAL_RE = re.compile(r"(我是潜水|潜水选手|别问我|我不知道|我不懂|我就看看)")
 _HUSH_SIGNAL_RE = re.compile(
-    r"(?:少耍点?手机|少刷点?手机|别刷手机|好吵|太吵|碎嘴|闭嘴|安静点|安静一?会|消停会|别刷屏|少说两?句|收声)"
+    r"(?:少耍点?手机|少刷点?手机|别刷手机|好吵|太吵|碎嘴|闭嘴|安静点|安静一?会|消停会|别刷屏|少说两?句|收声|搬屎|搬矢|别(?:发|丢)链接|少(?:发|丢)链接)"
 )
 _SELF_HUSH_PROMISE_RE = re.compile(r"(?:我收声|不刷了|先老实安静|先安静一?会|收起手机)")
 _TEXT_REPLY_AUTHOR_RE = re.compile(r"\[回复了([^\]]+?)的消息")
@@ -1075,7 +1075,7 @@ class BiliVideoSearcher:
             parts.append(f"简介摘录：{desc}")
         if hot_comments:
             parts.append("前排高赞热评（可直接原句复述玩梗或带空降秒数）：" + "；".join(hot_comments))
-        parts.append("如果确定就是群友提到的那个画面或梗，直接顺手甩出链接并配一句热评梗或短吐槽即可，不确定的话别硬凑。")
+        parts.append("如果确定就是群友提到的那个画面或梗，可以带上这个链接；不确定的话别硬凑。")
         return {
             "success": True,
             "found": True,

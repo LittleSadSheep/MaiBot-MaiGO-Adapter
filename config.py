@@ -185,16 +185,34 @@ class ProactiveShareConfig(PluginConfigBase):
         description="待分享口袋保质期（分钟，默认 300 即 5 小时）；超时仍未等到合适群氛围则自然忘掉不再硬发",
     )
     quiet_start_hour: int = Field(
-        default=1,
+        default=0,
         ge=0,
         le=23,
-        description="深夜免打扰起始小时（本地时区，含该整点；与结束小时相等表示不启用）",
+        description="深夜免打扰起始小时（本地时区，含该时刻；起止时刻完全相同表示不启用）",
+    )
+    quiet_start_minute: int = Field(
+        default=0,
+        ge=0,
+        le=59,
+        description="深夜免打扰起始分钟（与起始小时合起来是静默开始的时刻）",
     )
     quiet_end_hour: int = Field(
-        default=9,
+        default=8,
         ge=0,
         le=23,
-        description="深夜免打扰结束小时（本地时区，不含该整点；例如 1~9 表示 01:00-08:59 静默）",
+        description="深夜免打扰结束小时（本地时区，不含该时刻）",
+    )
+    quiet_end_minute: int = Field(
+        default=30,
+        ge=0,
+        le=59,
+        description="深夜免打扰结束分钟；默认 0:00~8:30 表示 00:00 起静默、08:30 整点恢复",
+    )
+    cold_group_latest_hour: int = Field(
+        default=23,
+        ge=0,
+        le=24,
+        description="冷群暖场（群里没在聊相关话题、纯找机会冒泡）的最晚小时，本地时间到点后不再暖场；24 表示不限制",
     )
     timezone_offset_hours: int = Field(default=8, ge=-12, le=14, description="判定作息与日上限的本地时区偏移（小时）")
     group_cooldown_minutes: int = Field(

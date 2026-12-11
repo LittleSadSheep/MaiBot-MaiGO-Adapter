@@ -27,15 +27,23 @@ def is_in_quiet_hours(
     start_hour: int,
     end_hour: int,
     tz_offset_hours: int = 8,
+    start_minute: int = 0,
+    end_minute: int = 0,
 ) -> bool:
-    """判断给定毫秒时间戳在本地作息时区下是否处于深夜免打扰时段。"""
-    if start_hour == end_hour:
+    """判断给定毫秒时间戳在本地作息时区下是否处于深夜免打扰时段（精确到分钟，支持跨零点）。
+
+    起点含、终点不含；起止完全相同视为不启用。例如 0:00~8:30 表示 00:00 起静默、08:30 整点恢复。
+    """
+    start_of_day = start_hour * 60 + start_minute
+    end_of_day = end_hour * 60 + end_minute
+    if start_of_day == end_of_day:
         return False
     tz = timezone(timedelta(hours=tz_offset_hours))
-    hour = datetime.fromtimestamp(ts_ms / 1000.0, tz=tz).hour
-    if start_hour < end_hour:
-        return start_hour <= hour < end_hour
-    return hour >= start_hour or hour < end_hour
+    local = datetime.fromtimestamp(ts_ms / 1000.0, tz=tz)
+    now_of_day = local.hour * 60 + local.minute
+    if start_of_day < end_of_day:
+        return start_of_day <= now_of_day < end_of_day
+    return now_of_day >= start_of_day or now_of_day < end_of_day
 
 
 def extract_plain_text(message: Dict[str, Any]) -> str:
@@ -729,7 +737,7 @@ def format_dynamic_block(
         vis_low = (target_visibility or "group").strip().lower()
         tlines = [
             "近期见闻存货（仅作群友提起时被动接茬或确认链接使用；对方只发表情包收尾、上一条没人接话冷场或深夜时段时，"
-            "严禁强行拐弯抛新话题、严禁冷场后追发长段技术补充或乱 @ 无关群友；若提起带链接的视频/新闻务必先甩出完整链接，只点 1 个最离谱槽点配短吐槽+表情包，不写百科摘要）："
+            "严禁强行拐弯抛新话题、严禁冷场后追发长段技术补充或乱 @ 无关群友；聊到带链接的视频/新闻时可以带上下面列出的原链接，只能用这里列出的链接，没列出的网址不要自己补）："
         ]
         added_topics = 0
         for topic in fresh_topics:
@@ -863,12 +871,14 @@ def format_replyer_topics_snippet(
     current_context_scopes: Sequence[str] = (),
     target_visibility: str = "group",
     active_share: Any = None,
+    lookup_links: Sequence[Tuple[str, str]] = (),
 ) -> str:
-    """为 Replyer 拼装紧凑的见闻核对卡与本轮主动分享原链接，解决只给 Planner 导致 Replyer 脑补错作品或吞链接的问题。
+    """为 Replyer 拼装紧凑的见闻核对卡、本轮主动分享的原链接与刚查证到的可引用链接。
 
     触发条件：``inject_into_replyer`` 生成回复提示时调用；
-    处理顺序：若存在刚触发的主动分享先输出必带链接与槽点 -> 严格沿用 ``peer``/``rumor`` 隔离规则筛选最多 4 条近期见闻
-    -> 附 1 行留白表达铁律（先发链接 + 1~2 句短吐槽/热评原话 + 顺手表情包，绝不替群友写百科说明书）。
+    处理顺序：本轮主动分享的素材事实与原链接 -> 刚联网查证到的链接 -> 严格沿用 ``peer``/``rumor`` 隔离规则筛选最多 4 条近期见闻；
+    原因：Planner 的文字转述会丢掉网址，Replyer 拿不到链接就会凭记忆编一个，所以链接必须直接交到 Replyer 手里。
+    只交代事实与链接，不传预写的反应或槽点，说什么、怎么说由 Replyer 按当前聊天自己决定。
     """
     lines: List[str] = []
     if active_share is not None:
@@ -878,14 +888,16 @@ def format_replyer_topics_snippet(
             if isinstance(lk, dict) and str(lk.get("url") or "").strip().startswith(("http://", "https://"))
         ]
         share_summary = str(getattr(active_share, "summary", "") or "").strip()[:100]
-        share_react = str(getattr(active_share, "reaction", "") or "").strip()[:100]
-        link_txt = f" 必带链接：{' '.join(share_links[:2])}" if share_links else ""
-        react_txt = f" 参考点：{share_react}" if share_react else ""
+        link_txt = f" 原始链接：{' '.join(share_links[:2])}" if share_links else ""
         if share_summary or link_txt:
-            lines.append(
-                f"【本轮主动分享必带素材】{share_summary}{react_txt}{link_txt}"
-                "（决定发就只甩链接 + 1~2 句自然口语吐槽，勿写“热评：”前缀与时长简介，勿强配表情包，留白给大家自己点看！）"
-            )
+            lines.append(f"【本轮主动分享素材】{share_summary}{link_txt}（决定发的话链接只能用这里给的；不想发就不发）")
+
+    if lookup_links:
+        link_lines = [f"- {title}：{url}" if title else f"- {url}" for title, url in lookup_links[:4]]
+        lines.append(
+            "【刚联网查证到的可引用链接】（要发链接就只能从这里和下面的见闻里选，里面没有的网址不要自己写）\n"
+            + "\n".join(link_lines)
+        )
 
     vis_low = (target_visibility or "group").strip().lower()
     topic_lines: List[str] = []
@@ -907,17 +919,16 @@ def format_replyer_topics_snippet(
         title = " ".join(str(topic.get("title") or "").split()).strip()
         if not title:
             continue
-        raw_point = str(topic.get("reaction") or topic.get("summary") or "").strip()
-        short_point = " ".join(raw_point.split()).strip()[:64]
+        brief = " ".join(str(topic.get("summary") or "").split()).strip()[:64]
         topic_vis = str(topic.get("visibility") or "public").strip().lower()
         src_url = " ".join(str(topic.get("source_url") or "").split()).strip()
         url_part = f" 链接：{src_url}" if (topic_vis != "private" and src_url.startswith(("http://", "https://"))) else ""
-        point_part = f"（槽点：{short_point}）" if short_point and short_point != title else ""
-        topic_lines.append(f"- {title}{point_part}{url_part}")
+        brief_part = f"（{brief}）" if brief and brief != title else ""
+        topic_lines.append(f"- {title}{brief_part}{url_part}")
 
     if topic_lines:
         lines.append(
-            "【见闻原题与链接核对（若本次提及下列内容，严禁篡改作品名称、必须带上对应链接，且只说1~2句短吐槽，勿写长科普）】\n"
+            "【见闻原题与链接核对（若本次提及下列内容，作品名称必须照原题，带链接时只能用下面列出的）】\n"
             + "\n".join(topic_lines)
         )
     return "\n".join(lines)
