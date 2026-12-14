@@ -190,7 +190,13 @@ class ProactiveShareConfig(PluginConfigBase):
         default=300,
         ge=30,
         le=1_440,
-        description="待分享口袋保质期（分钟，默认 300 即 5 小时）；超时仍未等到合适群氛围则自然忘掉不再硬发",
+        description="待分享口袋保质期（分钟，默认 300 即 5 小时）；按清醒时间计，深夜免打扰期间暂停计时；超时仍未等到合适群氛围则自然忘掉不再硬发",
+    )
+    overnight_catchup_limit: int = Field(
+        default=1,
+        ge=0,
+        le=5,
+        description="隔夜补发每日上限：深夜免打扰期间保质期暂停计时的素材，次日解禁后每日最多补发几条；0 表示隔夜素材一律不再补发",
     )
     quiet_start_hour: int = Field(
         default=0,

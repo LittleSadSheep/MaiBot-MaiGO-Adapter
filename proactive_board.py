@@ -6,7 +6,7 @@
 2. 严守单线程心智占用（「俩手一个脑子」）：正在直播或麦麦自身刚密集聊天时暂缓；
 3. 严守六道社交护栏：
    - 隐私红线：绝不将 ``private`` 留言带入群聊；
-   - 深夜免打扰：夜间静默且过期条目自然作废，不在早晨集中补发轰炸；
+   - 深夜免打扰：夜间静默，睡着的时间不计入保质期；隔夜素材次日解禁后每日限量补发（默认至多 1 条），不集中轰炸；
    - 无人回应自动闭嘴：某群上次主动冒泡后若尚无真人说话，锁定该群直到真人开口再解锁；
    - 氛围择时：群里正密集聊无关话题时暂缓；若恰好聊到同类词则高分顺势接茬，否则等待适度冷群暖场；
    - 动态群画像宁缺毋滥：仅记录多人多次高频出现的活跃词，低置信度或疑似反串语气直接忽略不硬整；
@@ -42,6 +42,8 @@ _VETO_LIGHT_BACKOFF_MS = 10 * 60 * 1000
 _SELF_ECHO_WINDOW_MS = 6 * 60 * 60 * 1000
 _MAX_RECENT_SELF_TEXTS = 12
 _MAX_PERSISTED_SELF_TEXTS = 10
+# 唤醒时间保质期逐日累加免打扰窗口重叠时的枚举天数上限，正常素材跨度远小于此，仅防极端配置死循环
+_MAX_OVERLAP_SCAN_DAYS = 40
 
 # 提取英文技术词与连续中文片段，再对中文片段做去虚词 2~4 字滑窗切分以精准匹配无空格中文聊天
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+#.-]{1,23}")
@@ -229,6 +231,8 @@ class ProactiveShareSettings:
     self_branch_id: str = "maibot"
     allowed_group_ids: Tuple[str, ...] = ()
     stash_ttl_ms: int = 300 * 60 * 1000
+    # 隔夜素材（在免打扰时段睡过觉）次日解禁后每日最多补发几条；0 表示隔夜素材一律不再补发
+    overnight_catchup_limit: int = 1
     quiet_start_hour: int = 0
     quiet_start_minute: int = 0
     quiet_end_hour: int = 8
@@ -411,6 +415,9 @@ class ProactiveBoardDispatcher:
         self._groups: Dict[str, GroupRuntimeState] = {}
         self._daily_date: str = ""
         self._daily_count: int = 0
+        # 隔夜补发计数：与每日额度同日翻转并持久化，重启后不重置，保证隔夜素材每日最多补发 N 条
+        self._catchup_date: str = ""
+        self._catchup_count: int = 0
         self._self_reply_times_ms: List[int] = []
         self._pending_checks: List[PendingShareCheck] = []
         self._dispatched_by_stream: Dict[str, Tuple[int, str, StashedBoardShare]] = {}
@@ -444,6 +451,9 @@ class ProactiveBoardDispatcher:
             }
         self._daily_date = str(raw.get("daily_date") or "")
         self._daily_count = max(0, int(raw.get("daily_count") or 0))
+        # 兼容旧 state 文件：无隔夜补发字段时从 0 起步
+        self._catchup_date = str(raw.get("catchup_date") or "")
+        self._catchup_count = max(0, int(raw.get("catchup_count") or 0))
         self._pending_checks = [
             chk
             for entry in (raw.get("pending_checks") or ())
@@ -462,6 +472,8 @@ class ProactiveBoardDispatcher:
             "groups": {gid: st.to_persisted_dict() for gid, st in self._groups.items()},
             "daily_date": self._daily_date,
             "daily_count": self._daily_count,
+            "catchup_date": self._catchup_date,
+            "catchup_count": self._catchup_count,
             "pending_checks": [chk.to_dict() for chk in self._pending_checks],
         }
         try:
@@ -487,11 +499,66 @@ class ProactiveBoardDispatcher:
             tz_offset_hours=self._settings.timezone_offset_hours,
         )
 
+    def _quiet_overlap_ms(self, start_ms: int, end_ms: int) -> int:
+        """统计 [start_ms, end_ms) 落在每日深夜免打扰窗口内的总毫秒数。
+
+        窗口语义与 ``is_in_quiet_hours`` 完全一致：本地时区、起点含终点不含、
+        起止相同视为不启用、结束时刻早于起始时刻表示跨零点窗口。
+        处理顺序：按本地日从查询起点前一天枚举到终点后一天，逐日构造窗口并累加与查询区间的交集；
+        枚举天数有上限，防止跨度异常的素材拖慢巡检。
+        """
+        if end_ms <= start_ms:
+            return 0
+        start_min = self._settings.quiet_start_hour * 60 + self._settings.quiet_start_minute
+        end_min = self._settings.quiet_end_hour * 60 + self._settings.quiet_end_minute
+        if start_min == end_min:
+            return 0
+        tz = timezone(timedelta(hours=self._settings.timezone_offset_hours))
+        first_day = datetime.fromtimestamp(start_ms / 1000.0, tz=tz).date()
+        last_day = datetime.fromtimestamp(end_ms / 1000.0, tz=tz).date()
+        if (last_day - first_day).days > _MAX_OVERLAP_SCAN_DAYS:
+            last_day = first_day + timedelta(days=_MAX_OVERLAP_SCAN_DAYS)
+        total = 0
+        day = first_day - timedelta(days=1)
+        while day <= last_day + timedelta(days=1):
+            day_start = datetime(day.year, day.month, day.day, tzinfo=tz)
+            window_start = day_start + timedelta(minutes=start_min)
+            window_end = day_start + timedelta(minutes=end_min)
+            if end_min < start_min:
+                # 跨零点窗口（如 23:00-次日07:00）：终点落到次日的对应时刻
+                window_end += timedelta(days=1)
+            overlap_start = max(start_ms, int(window_start.timestamp() * 1000))
+            overlap_end = min(end_ms, int(window_end.timestamp() * 1000))
+            if overlap_end > overlap_start:
+                total += overlap_end - overlap_start
+            day += timedelta(days=1)
+        return total
+
+    def _stash_expired(self, created_ms: int, now_ms: int) -> bool:
+        """判断素材是否已过保质期：免打扰时段睡着的时间不计入，只按清醒时间累计。
+
+        设计原因：深夜贴上留言板的分享若按墙钟过期，会在免打扰结束前全部作废，
+        白天永远无料可发；改为清醒时间后素材次日早上仍可用，隔夜补发数量由每日上限另行约束。
+        """
+        wall = now_ms - created_ms
+        if wall <= 0:
+            return False
+        awake = wall - self._quiet_overlap_ms(created_ms, now_ms)
+        return awake >= max(1, self._settings.stash_ttl_ms)
+
+    def _is_overnight_share(self, share: StashedBoardShare, now_ms: int) -> bool:
+        """判断素材是否属于隔夜补发：入袋后在免打扰时段睡过至少一段（如深夜贴的留言次日早上补发）。"""
+        return self._quiet_overlap_ms(share.created_at_ms, now_ms) > 0
+
     def _rollover_daily_counter(self, ts_ms: int) -> None:
         day_key = self._local_dt(ts_ms).strftime("%Y-%m-%d")
         if self._daily_date != day_key:
             self._daily_date = day_key
             self._daily_count = 0
+        # 隔夜补发计数与每日额度同一本地日翻转
+        if self._catchup_date != day_key:
+            self._catchup_date = day_key
+            self._catchup_count = 0
 
     def _group_state(self, group_id: str) -> GroupRuntimeState:
         return self._groups.setdefault(group_id, GroupRuntimeState())
@@ -742,14 +809,16 @@ class ProactiveBoardDispatcher:
                     links.append({"url": url, "title": str(mat.get("title") or "").strip()[:80]})
 
             created_at_ms = int(msg.get("created_at_ms") or now_ms)
+            # 基础截止时刻只做记录与持久化展示；实际过期判定走 _stash_expired（免打扰时段暂停计时）
             expires_at_ms = created_at_ms + self._settings.stash_ttl_ms
             seen_set.add(msg_id)
             self._seen_ids.append(msg_id)
             if len(self._seen_ids) > _KEEP_SEEN_IDS:
                 del self._seen_ids[:-_KEEP_SEEN_IDS]
 
-            # 已经超过口袋保质期的旧留言直接记已见丢弃，绝不补发过期内容
-            if expires_at_ms <= now_ms:
+            # 已经超过口袋保质期的旧留言直接记已见丢弃，绝不补发过期内容；
+            # 保质期按清醒时间计（免打扰时段暂停计时），深夜素材次日仍可隔夜补发
+            if self._stash_expired(created_at_ms, now_ms):
                 continue
 
             # 接入端安全守门：涉建政/引战/色暴、X 外网风险源、讣告悼念与纯搞笑混剪直接丢弃不入待分享口袋
@@ -906,6 +975,7 @@ class ProactiveBoardDispatcher:
         mode: str,
         group_topics: Sequence[str],
         recent_chat_lines: Sequence[str] = (),
+        now_ms: int = 0,
     ) -> str:
         """构造主动分享的发声提示：只交代素材事实与原始链接，说什么、怎么说交给 Maisaka 按当下群聊语境自行决定。
 
@@ -918,6 +988,13 @@ class ProactiveBoardDispatcher:
             url = primary["url"]
             title = primary.get("title") or ""
             link_block = f"\n原始链接：{url}" + (f"（{title}）" if title else "")
+        # 隔夜素材已经睡过一晚，开场白不再说“刚才”，避免明显的时间错位露馅
+        overnight = now_ms > 0 and self._quiet_overlap_ms(share.created_at_ms, now_ms) > 0
+        lead = (
+            f"你之前刷{where}的时候看到一个内容：{share.summary}{link_block}"
+            if overnight
+            else f"你刚才空闲刷{where}时顺手看到一个内容：{share.summary}{link_block}"
+        )
         scene_hint = (
             "看群里大家最近刚好聊到相近话题，如果觉得顺手可以顺势提一嘴。"
             if mode == "topic_match"
@@ -932,7 +1009,7 @@ class ProactiveBoardDispatcher:
         if recent_chat_lines:
             rehearsal_block = "\n【该群最近 10 分钟在场对话脉络】\n" + "\n".join(recent_chat_lines)
         return (
-            f"你刚才空闲刷{where}时顺手看到一个内容：{share.summary}{link_block}\n"
+            f"{lead}\n"
             f"{scene_hint}{profile_line}{rehearsal_block}\n"
             "【发不发、怎么发由你判断】\n"
             "1. 先看一眼上面的群聊氛围，做个预演：内容跟群里的兴趣对不上、群里正在认真讨论别的事、"
@@ -961,9 +1038,10 @@ class ProactiveBoardDispatcher:
         self._rollover_daily_counter(now_ms)
         rolled_back = self._reconcile_vetoed_shares(now_ms)
 
-        # 1. 先清理超出 4~6 小时保质期的旧条目：过了时机就自然忘掉，绝不积压补发
+        # 1. 先清理超保质期的旧条目：清醒时间过完就自然忘掉，绝不积压补发
+        # （免打扰时段暂停计时，深夜素材次日早上仍在，隔夜补发条数由每日上限另行约束）
         before = len(self._stash)
-        self._stash = [item for item in self._stash if item.expires_at_ms > now_ms]
+        self._stash = [item for item in self._stash if not self._stash_expired(item.created_at_ms, now_ms)]
         expired_dropped = len(self._stash) != before
         dirty = expired_dropped or rolled_back
 
@@ -1006,6 +1084,12 @@ class ProactiveBoardDispatcher:
                 remaining.append(share)
                 continue
 
+            # 隔夜素材（睡过免打扰时段的）受每日隔夜补发上限约束：
+            # 超限则留在口袋继续等合适氛围，清醒时间耗尽后自然作废，避免早晨集中补发轰炸
+            if self._is_overnight_share(share, now_ms) and self._catchup_count >= max(0, self._settings.overnight_catchup_limit):
+                remaining.append(share)
+                continue
+
             best_choice: Optional[Tuple[float, str, str, List[str]]] = None
             for gid in allowed_groups:
                 scored = self._score_group_for_share(gid, share, now_ms=now_ms)
@@ -1039,6 +1123,7 @@ class ProactiveBoardDispatcher:
                 mode=mode,
                 group_topics=group_topics,
                 recent_chat_lines=recent_lines,
+                now_ms=now_ms,
             )
             try:
                 res = await self._ctx.maisaka.proactive.trigger(
@@ -1066,6 +1151,10 @@ class ProactiveBoardDispatcher:
                 st.last_shared_ms = now_ms
                 st.unanswered_shares += 1
                 self._daily_count += 1
+                # 隔夜素材消耗隔夜补发额度（与每日额度独立计数），便于观察早晨补发节奏
+                overnight_dispatched = self._is_overnight_share(share, now_ms)
+                if overnight_dispatched:
+                    self._catchup_count += 1
                 self._pending_checks.append(
                     PendingShareCheck(
                         group_id=chosen_gid,
@@ -1080,7 +1169,10 @@ class ProactiveBoardDispatcher:
                 sent_this_tick = True
                 dispatched.append((share.message_id, chosen_gid))
                 self._logger.info(
-                    f"已按 {mode} 氛围向群 {chosen_gid} 触发主动分享（board_msg=#{share.message_id}, 今日第 {self._daily_count} 条）"
+                    f"已按 {mode} 氛围向群 {chosen_gid} 触发主动分享（board_msg=#{share.message_id}, "
+                    f"今日第 {self._daily_count} 条"
+                    + (f"，隔夜补发 第 {self._catchup_count} 条" if overnight_dispatched else "")
+                    + "）"
                 )
             else:
                 self._logger.warning(f"主动分享未被宿主受理（board_msg=#{share.message_id}, group={chosen_gid}）: {res}")

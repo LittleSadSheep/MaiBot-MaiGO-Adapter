@@ -163,6 +163,7 @@ class MaiGOAdapterPlugin(MaiBotPlugin):
             self_branch_id=(cfg.server.branch_id or "maibot").strip().lower(),
             allowed_group_ids=allowed,
             stash_ttl_ms=max(1, int(ps.stash_ttl_minutes)) * 60_000,
+            overnight_catchup_limit=max(0, int(ps.overnight_catchup_limit)),
             quiet_start_hour=int(ps.quiet_start_hour),
             quiet_start_minute=int(ps.quiet_start_minute),
             quiet_end_hour=int(ps.quiet_end_hour),

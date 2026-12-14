@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from tests.fake_host import (
     NOTIFY_GROUP_ID,
@@ -131,6 +131,8 @@ async def _make_plugin(
     max_delay_s: int = 60,
     daily_limit: int = 3,
     stash_ttl_min: int = 300,
+    overnight_catchup_limit: int = 1,
+    quiet_hours: Optional[Tuple[int, int, int, int]] = None,
 ) -> Any:
     plugin = plugin_mod.MaiGOAdapterPlugin(
         client_factory=lambda _cfg: client,
@@ -150,6 +152,13 @@ async def _make_plugin(
     cfg.proactive_share.max_delay_seconds = max_delay_s
     cfg.proactive_share.daily_limit = daily_limit
     cfg.proactive_share.stash_ttl_minutes = stash_ttl_min
+    cfg.proactive_share.overnight_catchup_limit = overnight_catchup_limit
+    if quiet_hours is not None:
+        qs_h, qs_m, qe_h, qe_m = quiet_hours
+        cfg.proactive_share.quiet_start_hour = qs_h
+        cfg.proactive_share.quiet_start_minute = qs_m
+        cfg.proactive_share.quiet_end_hour = qe_h
+        cfg.proactive_share.quiet_end_minute = qe_m
     plugin._ctx = host.make_context()
     plugin._plugin_config_instance = cfg
     await plugin.on_load()
@@ -240,8 +249,8 @@ async def test_stash_random_delay_topic_match_cold_group_and_single_target() -> 
         await plugin.on_unload()
 
 
-async def test_quiet_hours_live_skip_self_busy_and_stash_expiry() -> None:
-    """验证深夜免打扰、播中避让、自身密集聊天避让与 5 小时口袋过期自动忘掉。"""
+async def test_quiet_hours_overnight_rescue_live_skip_self_busy_and_daytime_expiry() -> None:
+    """验证深夜免打扰、隔夜素材次日限量补发、播中避让、自身密集聊天避让与清醒 5 小时过期。"""
     host = FakeHost()
     client = _BoardStubClient()
     # 2026-12-08 02:30+08:00 深夜免打扰时段
@@ -253,24 +262,37 @@ async def test_quiet_hours_live_skip_self_busy_and_stash_expiry() -> None:
         allowed_groups=[WHITELIST_GROUP_ID],
         min_delay_s=0,
         max_delay_s=0,
-        stash_ttl_min=300,  # 5 小时
+        stash_ttl_min=300,  # 清醒时间 5 小时
     )
     try:
-        # 1. 凌晨 02:30 收到一条分享 -> 深夜免打扰拦截
+        # 1. 凌晨 02:30 收到两条分享 -> 深夜免打扰拦截，但照常入袋（保质期暂停计时）
         client.board_messages_by_vis["group"] = [
-            _board_msg(201, summary="凌晨刷到一条奇葩新闻", created_at_ms=clock())
+            _board_msg(201, summary="凌晨刷到一条奇葩新闻", created_at_ms=clock()),
+            _board_msg(203, summary="凌晨刷到一条冷知识", created_at_ms=clock()),
         ]
         await plugin.refresh_once()
         assert host.trigger_calls == []
-        assert plugin._proactive_board.stash_size == 1
+        assert plugin._proactive_board.stash_size == 2
 
-        # 2. 到早上 09:05（已过 6.5 小时 > 5 小时保质期）-> 过期自然丢弃，不在早 9 点集中补发轰炸
+        # 2. 早上 09:05 解禁：睡着 6 小时不计入保质期（清醒仅 35 分钟），隔夜补发第 1 条
         clock.now_ms = _ts_ms(2026, 12, 8, 9, 5)
         await plugin.refresh_once()
-        assert host.trigger_calls == []
-        assert plugin._proactive_board.stash_size == 0
+        assert len(host.trigger_calls) == 1
+        call = host.trigger_calls[0]
+        assert call["metadata"]["board_message_id"] == 201
+        assert call["metadata"]["mode"] == "cold_group"
+        # 隔夜素材开场白改为“之前刷”，不再说“刚才”
+        assert "之前刷" in call["intent"]
+        assert "刚才" not in call["intent"]
+        assert plugin._proactive_board.stash_size == 1
 
-        # 3. 播中避让（俩手一个脑子）：存在健康在播场次时暂缓
+        # 3. 第 2 条隔夜素材被每日隔夜补发上限（默认 1 条）挡住，留在口袋
+        clock.advance(30_000)
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+        assert plugin._proactive_board.stash_size == 1
+
+        # 4. 播中避让（俩手一个脑子）：存在健康在播场次时白天新素材暂缓
         client.active_sessions = [
             {"checkout_id": "chk-1", "status": "active", "last_heartbeat_ms": clock()}
         ]
@@ -278,24 +300,143 @@ async def test_quiet_hours_live_skip_self_busy_and_stash_expiry() -> None:
             _board_msg(202, summary="白天刷到一条新奇开源项目", created_at_ms=clock())
         ]
         await plugin.refresh_once()
-        assert host.trigger_calls == []
-        assert plugin._proactive_board.stash_size == 1
+        assert len(host.trigger_calls) == 1
+        assert plugin._proactive_board.stash_size == 2
 
-        # 4. 下播后，但麦麦刚刚 30 秒内连发 2 条群回复（高强度聊天）-> 依然暂缓
+        # 5. 下播后，但麦麦刚刚 30 秒内连发 2 条群回复（高强度聊天）-> 依然暂缓
         client.active_sessions = []
         plugin._proactive_board.record_self_reply(group_id=WHITELIST_GROUP_ID)
         clock.advance(20_000)
         plugin._proactive_board.record_self_reply(group_id=WHITELIST_GROUP_ID)
         await plugin.refresh_once()
-        assert host.trigger_calls == []
-
-        # 5. 闲下来 3 分钟后 -> 顺利触发分享
-        clock.advance(180_000)
-        await plugin.refresh_once()
         assert len(host.trigger_calls) == 1
-        assert host.trigger_calls[0]["metadata"]["board_message_id"] == 202
+
+        # 6. 群友开口解除无人回应锁；等同群 3 小时冷却结束后，白天素材 202 顺利触发
+        clock.now_ms = _ts_ms(2026, 12, 8, 9, 10)
+        plugin._proactive_board.record_human_activity(
+            group_id=WHITELIST_GROUP_ID, sender_id="u1", text="早上好呀"
+        )
+        clock.now_ms = _ts_ms(2026, 12, 8, 12, 10)
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 2
+        assert host.trigger_calls[1]["metadata"]["board_message_id"] == 202
+        # 白天素材没睡过免打扰时段，开场白仍是“刚才空闲刷”
+        assert "刚才空闲刷" in host.trigger_calls[1]["intent"]
+
+        # 7. 清醒时间满 5 小时自然作废：隔夜素材 203 清醒 6 小时过保 -> 不积压补发
+        clock.now_ms = _ts_ms(2026, 12, 8, 14, 31)
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 2
+        assert plugin._proactive_board.stash_size == 0
     finally:
         await plugin.on_unload()
+
+
+async def test_overnight_catchup_limit_zero_blocks_rescue_only() -> None:
+    """overnight_catchup_limit=0 时隔夜素材不再补发并自然作废，白天素材不受影响。"""
+    host = FakeHost()
+    client = _BoardStubClient()
+    clock = ManualClock(_ts_ms(2026, 12, 8, 2, 30))
+    plugin = await _make_plugin(
+        host,
+        client,
+        clock,
+        allowed_groups=[WHITELIST_GROUP_ID],
+        min_delay_s=0,
+        max_delay_s=0,
+        overnight_catchup_limit=0,
+    )
+    try:
+        # 凌晨入袋 -> 免打扰拦截
+        client.board_messages_by_vis["group"] = [
+            _board_msg(301, summary="凌晨刷到一条离谱新闻", created_at_ms=clock())
+        ]
+        await plugin.refresh_once()
+        assert host.trigger_calls == []
+        assert plugin._proactive_board.stash_size == 1
+
+        # 早上解禁：隔夜补发上限为 0 -> 不发；清醒 5 小时后自然作废
+        clock.now_ms = _ts_ms(2026, 12, 8, 9, 5)
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 0
+        assert plugin._proactive_board.stash_size == 1
+        clock.now_ms = _ts_ms(2026, 12, 8, 14, 31)
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 0
+        assert plugin._proactive_board.stash_size == 0
+
+        # 白天新素材照常触发（隔夜上限不影响当天清醒素材）
+        client.board_messages_by_vis["group"] = [
+            _board_msg(302, summary="白天刷到一条新模组发布", created_at_ms=clock())
+        ]
+        await plugin.refresh_once()
+        assert len(host.trigger_calls) == 1
+        assert host.trigger_calls[0]["metadata"]["board_message_id"] == 302
+        assert "刚才空闲刷" in host.trigger_calls[0]["intent"]
+    finally:
+        await plugin.on_unload()
+
+
+async def test_quiet_overlap_cross_midnight_and_disabled() -> None:
+    """跨零点免打扰窗口的重叠计算与清醒时间过期，以及起止相同视为不启用。"""
+    host = FakeHost()
+    client = _BoardStubClient()
+    clock = ManualClock(_ts_ms(2026, 12, 8, 22, 0))
+    plugin = await _make_plugin(
+        host,
+        client,
+        clock,
+        allowed_groups=[WHITELIST_GROUP_ID],
+        quiet_hours=(23, 0, 7, 0),
+    )
+    try:
+        board = plugin._proactive_board
+        # 23:30 -> 次日 06:00 落在 23:00-07:00 窗口内：30 分钟 + 6 小时
+        assert board._quiet_overlap_ms(_ts_ms(2026, 12, 8, 23, 30), _ts_ms(2026, 12, 9, 6, 0)) == 23_400_000
+        # 白天区间与窗口无交集
+        assert board._quiet_overlap_ms(_ts_ms(2026, 12, 8, 10, 0), _ts_ms(2026, 12, 8, 11, 0)) == 0
+        # 只蹭到窗口尾部 30 分钟（窗口从前一天 23:00 起跨到当天 07:00）
+        assert board._quiet_overlap_ms(_ts_ms(2026, 12, 9, 6, 30), _ts_ms(2026, 12, 9, 8, 0)) == 1_800_000
+        # 跨一整夜：22:00 -> 次日 08:00 命中 23:00-07:00 全窗 8 小时
+        assert board._quiet_overlap_ms(_ts_ms(2026, 12, 8, 22, 0), _ts_ms(2026, 12, 9, 8, 0)) == 28_800_000
+        # 跨两天则累加两夜的完整窗口
+        assert board._quiet_overlap_ms(_ts_ms(2026, 12, 8, 10, 0), _ts_ms(2026, 12, 10, 10, 0)) == 57_600_000
+
+        # 清醒时间过期：22:00 入袋素材睡 8 小时后，次日 10:00 清醒 4 小时仍存活，12:00 清醒 6 小时过保
+        # （用健康在播场次挡住触发，只考察留存与过期）
+        clock.now_ms = _ts_ms(2026, 12, 9, 10, 0)
+        client.active_sessions = [
+            {"checkout_id": "chk-1", "status": "active", "last_heartbeat_ms": clock()}
+        ]
+        client.board_messages_by_vis["group"] = [
+            _board_msg(401, summary="深夜刷到一条资源汇总", created_at_ms=_ts_ms(2026, 12, 8, 22, 0))
+        ]
+        await plugin.refresh_once()
+        assert plugin._proactive_board.stash_size == 1
+        clock.now_ms = _ts_ms(2026, 12, 9, 12, 0)
+        client.active_sessions[0]["last_heartbeat_ms"] = clock()
+        await plugin.refresh_once()
+        assert plugin._proactive_board.stash_size == 0
+    finally:
+        await plugin.on_unload()
+
+    # 起止时刻完全相同表示不启用免打扰：任意跨度的窗口重叠都为 0
+    host2 = FakeHost()
+    client2 = _BoardStubClient()
+    clock2 = ManualClock(_ts_ms(2026, 12, 8, 10, 0))
+    plugin2 = await _make_plugin(
+        host2,
+        client2,
+        clock2,
+        allowed_groups=[WHITELIST_GROUP_ID],
+        quiet_hours=(5, 0, 5, 0),
+    )
+    try:
+        assert plugin2._proactive_board._quiet_overlap_ms(
+            _ts_ms(2026, 12, 8, 0, 0), _ts_ms(2026, 12, 9, 23, 0)
+        ) == 0
+    finally:
+        await plugin2.on_unload()
 
 
 async def test_unanswered_lock_human_unlock_daily_limit_and_privacy_isolation() -> None:
