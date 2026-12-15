@@ -1,4 +1,4 @@
-"""播中跨端信令外发调度器：将直播完成回执与直播主动冒泡交给 QQ 麦麦自然发声。"""
+"""跨端信令外发调度器：将直播完成回执、直播主动冒泡与下播小结交给 QQ 麦麦自然发声。"""
 
 from __future__ import annotations
 
@@ -95,7 +95,10 @@ class SignalDispatcher:
             if direction == "to_live":
                 sent = await self._handle_receipt_signal(sig, client=client)
             elif direction == "from_live":
-                sent = await self._handle_live_post_signal(sig, client=client)
+                if str(sig.get("kind") or "").strip() == "recap":
+                    sent = await self._handle_recap_signal(sig, client=client)
+                else:
+                    sent = await self._handle_live_post_signal(sig, client=client)
             else:
                 sent = False
             if sent:
@@ -241,6 +244,75 @@ class SignalDispatcher:
             reply_note="" if delivered else "触发主动发言未被宿主受理",
         )
         return delivered
+
+    async def _handle_recap_signal(
+        self,
+        sig: Dict[str, Any],
+        *,
+        client: Optional[MaiGOClient],
+    ) -> bool:
+        """处理正式直播签入后的下播小结：把本场纪要交给麦麦，让她用自己的口吻在群里说一场播了啥。
+
+        小结由 MaiGO 在签入时拼装（时长、纪要、转正留单），目标群留空——与直播主动冒泡
+        不同，直播端无从知道该发哪个群，这里按配置的默认群落点；未配置默认群且允许多群时
+        不发，宁缺勿错。
+        """
+        sig_id = int(sig["id"])
+        checkout_id = str(sig["checkout_id"])
+        allowed = self._settings.allowed_group_ids
+        group_id = self._tracker.resolve_group_by_target(
+            str(sig.get("target_scope") or ""),
+            allowed_group_ids=allowed,
+            default_group_id=self._settings.default_group_id,
+        )
+        if not group_id:
+            self._logger.warning(f"下播小结信令 #{sig_id} 未匹配到落点群（未配置默认群或多群无默认），跳过")
+            self._remember(sig_id)
+            await self._ack_notified(
+                client,
+                checkout_id,
+                sig_id,
+                status="expired",
+                reply_note="未配置默认群，无处发下播小结",
+            )
+            return False
+
+        stream_id = await self._resolve_group_to_stream(group_id)
+        if not stream_id:
+            self._logger.warning(f"下播小结信令 #{sig_id} 解析群 {group_id} 会话失败，跳过")
+            self._remember(sig_id)
+            await self._ack_notified(
+                client,
+                checkout_id,
+                sig_id,
+                status="expired",
+                reply_note="解析目标群会话失败",
+            )
+            return False
+
+        content = str(sig.get("content") or "").strip()
+        self._remember(sig_id)
+        # 防吹牛约束写进提示词：她只能转述小结里真发生的事，纪要里没有的不得编
+        prompt = (
+            f"你刚下播。这是这场直播的小结：\n{content}\n"
+            "用你自己的自然口吻在群里跟大家聊聊今天这场播了什么，简短自然、不要带系统腔；"
+            "只说小结里真发生的事，小结里没提到的不要编。"
+            "如果小结里有没办完、留到下次的事，顺带提一句下次补上。"
+        )
+        ok = await self._trigger_proactive(
+            stream_id,
+            prompt,
+            reason="maigo_recap",
+            metadata={"source": "maigo", "signal_id": sig_id, "checkout_id": checkout_id},
+        )
+        await self._ack_notified(
+            client,
+            checkout_id,
+            sig_id,
+            status="done" if ok else "expired",
+            reply_note="" if ok else "触发主动发言未被宿主受理",
+        )
+        return ok
 
     async def _maybe_send_media(
         self,
